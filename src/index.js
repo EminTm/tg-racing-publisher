@@ -6,7 +6,8 @@ const DEFAULT_CONFIG = {
   scheduleTime: "09:00",
   lastSentDate: "",
   asbdavaniUrl: "https://asbdavani.app/racecards",
-  tjkUrl: "https://www.tjk.org/TR/YarisSever/Info/Page/GunlukYarisProgrami"
+  tjkUrl: "https://www.tjk.org/TR/YarisSever/Info/Page/GunlukYarisProgrami",
+  intlUrl: "https://www.sportinglife.com/racing/racecards"
 };
 
 export default {
@@ -15,16 +16,18 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/") {
       const cfg = await getConfig(env);
-      const asbCache = await getJsonKv(env, "cache:asbdavani");
-      const tjkCities = await getJsonKv(env, "cache:tjk_cities");
+      const asb = await getJsonKv(env, "cache:asbdavani");
+      const tjk = await getJsonKv(env, "cache:tjk_cities");
+      const intl = await getJsonKv(env, "cache:intl_meetings");
       return jsonRes({
         ok: true,
-        bot: "Racing Interactive Bot v3.0 (Iran + Turkey)",
+        bot: "Racing Bot v4.0 (Iran + Turkey + Europe/Intl)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
-        iranCachedRounds: asbCache?.races?.length || 0,
-        turkeyCachedCities: tjkCities?.cities?.length || 0,
+        iranRounds: asb?.races?.length || 0,
+        turkeyCities: tjk?.cities?.length || 0,
+        intlMeetings: intl?.meetings?.length || 0,
         targetGroupSet: Boolean(cfg.targetChatId),
         scheduleTime: cfg.scheduleTime
       });
@@ -34,28 +37,28 @@ export default {
       return handleSetup(env, url);
     }
 
-    if (request.method === "GET" && url.pathname === "/debug-tjk") {
+    if (request.method === "GET" && url.pathname === "/debug-unibet") {
+      const expected = env.SETUP_KEY || "1234";
+      if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
+      const page = await fetchRawHtml("https://www.unibet.nl/betting/racing");
+      return jsonRes({
+        ok: page.ok,
+        error: page.error || null,
+        htmlLength: page.html?.length || 0,
+        preview: htmlToReadableText(page.html || "").slice(0, 400)
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/debug-intl") {
       const expected = env.SETUP_KEY || "1234";
       if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
       const cfg = await getConfig(env);
-      const res = await fetchTjkCities(cfg.tjkUrl);
-      let firstCityRaces = 0;
-      let firstCitySample = "";
-      if (res.ok && res.cities.length > 0) {
-        const cityHtmlRes = await fetchRawHtml(res.cities[0].url);
-        if (cityHtmlRes.ok) {
-          const parsed = parseTjkHtmlTables(cityHtmlRes.html, res.cities[0].name);
-          firstCityRaces = parsed.length;
-          firstCitySample = htmlToReadableText(cityHtmlRes.html).slice(0, 500);
-        }
-      }
+      const res = await fetchIntlMeetings(cfg.intlUrl);
       return jsonRes({
         ok: res.ok,
         error: res.error || null,
-        citiesCount: res.cities?.length || 0,
-        cities: res.cities || [],
-        firstCityParsedRaces: firstCityRaces,
-        firstCitySample
+        meetingsCount: res.meetings?.length || 0,
+        meetings: (res.meetings || []).slice(0, 8)
       });
     }
 
@@ -93,6 +96,7 @@ export default {
         (async () => {
           await refreshAsbdavaniCache(env, cfg);
           await refreshTjkCitiesCache(env, cfg);
+          await refreshIntlMeetingsCache(env, cfg);
           if (cfg.targetChatId) {
             await sendPublicSitesMenu(env, cfg.targetChatId);
           }
@@ -116,9 +120,7 @@ async function handleSetup(env, url) {
   if (env.WEBHOOK_SECRET) payload.secret_token = env.WEBHOOK_SECRET;
 
   const res = await tg(env.BOT_TOKEN, "setWebhook", payload);
-  return textRes(
-    res.ok ? `✅ ربات به تلگرام متصل شد!\nآدرس: ${webhookUrl}` : `❌ خطا: ${JSON.stringify(res)}`
-  );
+  return textRes(res.ok ? `✅ ربات متصل شد!\nآدرس: ${webhookUrl}` : `❌ خطا: ${JSON.stringify(res)}`);
 }
 
 async function handleMessage(env, msg) {
@@ -209,13 +211,12 @@ async function handleCallback(env, ctx, cb) {
   const isOwner = isBotOwner(env, cfg, cb.from.id);
   const isPrivateOwner = isOwner && msg.chat.type === "private";
 
-  // --- بخش ایران (asbdavani.app) ---
+  // --- ۱. ایران (asbdavani.app) ---
   if (data === "site:asbdavani") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     let cache = await getJsonKv(env, "cache:asbdavani");
-
     if (!cache || !Array.isArray(cache.races) || cache.races.length === 0) {
-      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت لیست دورها از <b>asbdavani.app</b>...");
+      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت دورهای <b>asbdavani.app</b>...");
       const res = await refreshAsbdavaniCache(env, cfg);
       if (!res.ok) {
         await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا:\n${escapeHtml(res.error)}`, {
@@ -225,7 +226,6 @@ async function handleCallback(env, ctx, cb) {
       }
       cache = res.cache;
     }
-
     await editToIranRoundsMenu(env, chatId, msg.message_id, cache, isPrivateOwner);
     return;
   }
@@ -239,29 +239,26 @@ async function handleCallback(env, ctx, cb) {
       return;
     }
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    const msgText = formatRaceMessage(cache.eventTitle || "مسابقات ایران", cfg.asbdavaniUrl, race);
-    await sendLongText(env.BOT_TOKEN, chatId, msgText);
+    await sendLongText(env.BOT_TOKEN, chatId, formatRaceMessage(cache.eventTitle || "مسابقات ایران", cfg.asbdavaniUrl, race));
     return;
   }
 
-  // --- بخش ترکیه (tjk.org) ---
+  // --- ۲. ترکیه (tjk.org) ---
   if (data === "site:tjk" || data === "back_tjk_cities") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     const today = getTehranNow().dateStr;
     let tjkCache = await getJsonKv(env, "cache:tjk_cities");
-
     if (!tjkCache || tjkCache.dateStr !== today || !tjkCache.cities?.length) {
-      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت لیست پیست‌های امروز ترکیه از <b>tjk.org</b>...");
+      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت پیست‌های امروز ترکیه...");
       const res = await refreshTjkCitiesCache(env, cfg);
       if (!res.ok) {
-        await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا در دریافت ترکیه:\n${escapeHtml(res.error)}`, {
+        await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا در ترکیه:\n${escapeHtml(res.error)}`, {
           inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]]
         });
         return;
       }
       tjkCache = res.cache;
     }
-
     await editToTjkCitiesMenu(env, chatId, msg.message_id, tjkCache, isPrivateOwner);
     return;
   }
@@ -271,12 +268,7 @@ async function handleCallback(env, ctx, cb) {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     const citiesCache = await getJsonKv(env, "cache:tjk_cities");
     const city = citiesCache?.cities?.[cityIdx];
-    if (!city) {
-      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⚠️ لیست شهرها بروز نیست؛ لطفاً بروزرسانی بزنید.", {
-        inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]]
-      });
-      return;
-    }
+    if (!city) return;
 
     const today = getTehranNow().dateStr;
     let cityCache = await getJsonKv(env, `cache:tjk_city:${cityIdx}`);
@@ -284,30 +276,88 @@ async function handleCallback(env, ctx, cb) {
       await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⏳ در حال دریافت کورس‌های <b>${escapeHtml(city.name)}</b>...`);
       const res = await refreshTjkCityRaces(env, cityIdx, city);
       if (!res.ok) {
-        await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا در ${escapeHtml(city.name)}:\n${escapeHtml(res.error)}`, {
+        await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا:\n${escapeHtml(res.error)}`, {
           inline_keyboard: [[{ text: "🔙 بازگشت به شهرها", callback_data: "back_tjk_cities" }]]
         });
         return;
       }
       cityCache = res.cache;
     }
-
     await editToTjkRoundsMenu(env, chatId, msg.message_id, cityIdx, cityCache, isPrivateOwner);
     return;
   }
 
   if (data.startsWith("tjk_round:")) {
-    const parts = data.split(":");
-    const cityIdx = parseInt(parts[1], 10);
-    const roundIdx = parseInt(parts[2], 10);
-    const cityCache = await getJsonKv(env, `cache:tjk_city:${cityIdx}`);
-    const race = cityCache?.races?.[roundIdx];
+    const [, cIdx, rIdx] = data.split(":");
+    const cityCache = await getJsonKv(env, `cache:tjk_city:${cIdx}`);
+    const race = cityCache?.races?.[parseInt(rIdx, 10)];
     if (!race) {
-      await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "اطلاعات این دور قدیمی است؛ شهر را بروزرسانی کنید.", show_alert: true });
+      await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "دور قدیمی است؛ بروزرسانی کنید.", show_alert: true });
       return;
     }
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    const msgText = formatRaceMessage(cityCache.eventTitle, cityCache.siteUrl, race);
+    await sendLongText(env.BOT_TOKEN, chatId, formatRaceMessage(cityCache.eventTitle, cityCache.siteUrl, race));
+    return;
+  }
+
+  // --- ۳. اروپا و بین‌الملل (SportingLife / AtTheRaces) ---
+  if (data === "site:intl" || data === "back_intl_cities") {
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
+    const today = getTehranNow().dateStr;
+    let intlCache = await getJsonKv(env, "cache:intl_meetings");
+    if (!intlCache || intlCache.dateStr !== today || !intlCache.meetings?.length) {
+      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت پیست‌های امروز اروپا و بین‌الملل...");
+      const res = await refreshIntlMeetingsCache(env, cfg);
+      if (!res.ok) {
+        await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⚠️ خطا در بخش بین‌الملل:\n${escapeHtml(res.error)}`, {
+          inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]]
+        });
+        return;
+      }
+      intlCache = res.cache;
+    }
+    await editToIntlMeetingsMenu(env, chatId, msg.message_id, intlCache, isPrivateOwner);
+    return;
+  }
+
+  if (data.startsWith("intl_city:")) {
+    const mIdx = parseInt(data.split(":")[1], 10);
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
+    const intlCache = await getJsonKv(env, "cache:intl_meetings");
+    const meeting = intlCache?.meetings?.[mIdx];
+    if (!meeting) return;
+    await editToIntlRacesMenu(env, chatId, msg.message_id, mIdx, meeting);
+    return;
+  }
+
+  if (data.startsWith("intl_round:")) {
+    const [, mIdxStr, rIdxStr] = data.split(":");
+    const mIdx = parseInt(mIdxStr, 10);
+    const rIdx = parseInt(rIdxStr, 10);
+    const intlCache = await getJsonKv(env, "cache:intl_meetings");
+    const meeting = intlCache?.meetings?.[mIdx];
+    const raceStub = meeting?.races?.[rIdx];
+    if (!raceStub) {
+      await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "دور قدیمی است؛ بروزرسانی کنید.", show_alert: true });
+      return;
+    }
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال آماده‌سازی دور..." });
+
+    const today = getTehranNow().dateStr;
+    const cacheKey = `cache:intl_race:${mIdx}:${rIdx}`;
+    let raceCache = await getJsonKv(env, cacheKey);
+
+    if (!raceCache || raceCache.dateStr !== today || raceCache.raceUrl !== raceStub.url || !raceCache.race?.horses?.length) {
+      const res = await fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx);
+      if (!res.ok) {
+        await sendText(env.BOT_TOKEN, chatId, `⚠️ خطا در دریافت دور ${rIdx + 1} (${escapeHtml(meeting.name)}):\n${escapeHtml(res.error)}`);
+        return;
+      }
+      raceCache = { dateStr: today, raceUrl: raceStub.url, race: res.race };
+      await setJsonKv(env, cacheKey, raceCache);
+    }
+
+    const msgText = formatRaceMessage(`مسابقات بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race);
     await sendLongText(env.BOT_TOKEN, chatId, msgText);
     return;
   }
@@ -329,8 +379,8 @@ async function handleCallback(env, ctx, cb) {
   }
 
   if (data === "admin_refresh:asbdavani") {
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال بروزرسانی ایران..." });
-    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت کورس‌های جدید از <b>asbdavani.app</b>...");
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "بروزرسانی ایران..." });
+    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت کورس‌های ایران...");
     const res = await refreshAsbdavaniCache(env, cfg);
     if (!res.ok) {
       await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `❌ خطا:\n${escapeHtml(res.error)}`, {
@@ -343,8 +393,8 @@ async function handleCallback(env, ctx, cb) {
   }
 
   if (data === "admin_refresh:tjk") {
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال بروزرسانی ترکیه..." });
-    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت پیست‌های امروز از <b>tjk.org</b>...");
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "بروزرسانی ترکیه..." });
+    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت پیست‌های ترکیه...");
     const res = await refreshTjkCitiesCache(env, cfg);
     if (!res.ok) {
       await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `❌ خطا:\n${escapeHtml(res.error)}`, {
@@ -356,17 +406,31 @@ async function handleCallback(env, ctx, cb) {
     return;
   }
 
+  if (data === "admin_refresh:intl") {
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "بروزرسانی اروپا..." });
+    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, "⏳ در حال دریافت پیست‌های اروپا و بین‌الملل...");
+    const res = await refreshIntlMeetingsCache(env, cfg);
+    if (!res.ok) {
+      await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `❌ خطا:\n${escapeHtml(res.error)}`, {
+        inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]]
+      });
+      return;
+    }
+    await editToIntlMeetingsMenu(env, chatId, msg.message_id, res.cache, isPrivateOwner);
+    return;
+  }
+
   if (data.startsWith("admin_refresh_tjk_city:")) {
     const cityIdx = parseInt(data.split(":")[1], 10);
     const citiesCache = await getJsonKv(env, "cache:tjk_cities");
     const city = citiesCache?.cities?.[cityIdx];
     if (!city) return;
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال بروزرسانی شهر..." });
-    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⏳ در حال دریافت جدیدترین دورهای <b>${escapeHtml(city.name)}</b>...`);
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "بروزرسانی شهر..." });
+    await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `⏳ در حال دریافت دورهای <b>${escapeHtml(city.name)}</b>...`);
     const res = await refreshTjkCityRaces(env, cityIdx, city);
     if (!res.ok) {
       await editMsg(env.BOT_TOKEN, chatId, msg.message_id, `❌ خطا:\n${escapeHtml(res.error)}`, {
-        inline_keyboard: [[{ text: "🔙 بازگشت به شهرها", callback_data: "back_tjk_cities" }]]
+        inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_tjk_cities" }]]
       });
       return;
     }
@@ -381,7 +445,7 @@ async function handleCallback(env, ctx, cb) {
     }
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "ارسال شد ✅" });
     await sendPublicSitesMenu(env, cfg.targetChatId);
-    await sendText(env.BOT_TOKEN, chatId, `✅ منوی دکمه‌ای (ایران + ترکیه) به گروه <b>${escapeHtml(cfg.targetChatTitle)}</b> ارسال شد.`);
+    await sendText(env.BOT_TOKEN, chatId, `✅ منوی دکمه‌ای (ایران + ترکیه + اروپا) به گروه <b>${escapeHtml(cfg.targetChatTitle)}</b> ارسال شد.`);
     return;
   }
 
@@ -407,17 +471,139 @@ async function handleCallback(env, ctx, cb) {
   }
 }
 
-// ================= منطق سایت ترکیه (TJK) =================
+// ================= بخش ۳: اروپا و بین‌الملل (SportingLife + AtTheRaces) =================
 
-async function refreshTjkCitiesCache(env, cfg) {
-  const res = await fetchTjkCities(cfg.tjkUrl);
+async function refreshIntlMeetingsCache(env, cfg) {
+  const res = await fetchIntlMeetings(cfg.intlUrl);
   if (!res.ok) return res;
   const now = getTehranNow();
   const cacheObj = {
     dateStr: now.dateStr,
     updatedAt: now.fullStr,
-    cities: res.cities
+    meetings: res.meetings
   };
+  await setJsonKv(env, "cache:intl_meetings", cacheObj);
+  return { ok: true, cache: cacheObj };
+}
+
+async function fetchIntlMeetings(primaryUrl) {
+  const page = await fetchRawHtml(primaryUrl);
+  if (page.ok) {
+    const slMeetings = parseSportingLifeMeetings(page.html);
+    if (slMeetings.length > 0) return { ok: true, meetings: slMeetings };
+  }
+
+  const atrPage = await fetchRawHtml("https://www.attheraces.com/racecards");
+  if (atrPage.ok) {
+    const atrMeetings = parseAtrMeetings(atrPage.html);
+    if (atrMeetings.length > 0) return { ok: true, meetings: atrMeetings };
+  }
+
+  return {
+    ok: false,
+    error: page.ok
+      ? "مسابقه‌ای در صفحه اروپا/بین‌الملل یافت نشد (احتمالاً ساختار صفحه نیاز به مرورگر دارد)."
+      : page.error
+  };
+}
+
+function parseSportingLifeMeetings(html) {
+  const meetingsMap = new Map();
+  const urlRegex = /\/racing\/racecards\/(\d{4}-\d{2}-\d{2})\/([a-z0-9-]+)\/racecard\/(\d+)\/([a-z0-9-]+)/gi;
+  let m;
+  while ((m = urlRegex.exec(html)) !== null) {
+    const trackSlug = m[2];
+    const raceId = m[3];
+    const fullUrl = `https://www.sportinglife.com${m[0]}`;
+    const trackName = slugToTitle(trackSlug);
+
+    if (!meetingsMap.has(trackSlug)) {
+      meetingsMap.set(trackSlug, { name: trackName, slug: trackSlug, races: [], seenIds: new Set() });
+    }
+    const meeting = meetingsMap.get(trackSlug);
+    if (!meeting.seenIds.has(raceId)) {
+      meeting.seenIds.add(raceId);
+      const afterSnippet = html.slice(m.index, Math.min(html.length, m.index + 300));
+      const timeMatch = /(\d{1,2}:\d{2})/.exec(afterSnippet);
+      meeting.races.push({
+        id: raceId,
+        time: timeMatch ? timeMatch[1] : "",
+        url: fullUrl
+      });
+    }
+  }
+
+  return [...meetingsMap.values()]
+    .map((x) => ({ name: x.name, slug: x.slug, races: x.races }))
+    .filter((x) => x.races.length > 0)
+    .slice(0, 20);
+}
+
+function parseAtrMeetings(html) {
+  const meetingsMap = new Map();
+  const urlRegex = /\/racecard\/([A-Za-z0-9_-]+)\/(\d{1,2}-[A-Za-z]+-\d{4})\/(\d{4})/gi;
+  let m;
+  while ((m = urlRegex.exec(html)) !== null) {
+    const trackSlug = m[1];
+    const timeRaw = m[3];
+    const timeFmt = `${timeRaw.slice(0, 2)}:${timeRaw.slice(2, 4)}`;
+    const fullUrl = `https://www.attheraces.com${m[0]}`;
+    const trackName = slugToTitle(trackSlug);
+
+    if (!meetingsMap.has(trackSlug)) {
+      meetingsMap.set(trackSlug, { name: trackName, slug: trackSlug, races: [], seenUrls: new Set() });
+    }
+    const meeting = meetingsMap.get(trackSlug);
+    if (!meeting.seenUrls.has(fullUrl)) {
+      meeting.seenUrls.add(fullUrl);
+      meeting.races.push({ id: timeRaw, time: timeFmt, url: fullUrl });
+    }
+  }
+  return [...meetingsMap.values()]
+    .map((x) => ({ name: x.name, slug: x.slug, races: x.races }))
+    .filter((x) => x.races.length > 0)
+    .slice(0, 20);
+}
+
+async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
+  const page = await fetchRawHtml(raceStub.url);
+  if (!page.ok) return page;
+
+  if (!hasAiKey(env)) {
+    return { ok: false, error: "کلید هوش مصنوعی ثبت نشده است." };
+  }
+
+  const nextData = extractNextDataText(page.html);
+  const readable = htmlToReadableText(page.html);
+  const combined = nextData
+    ? `--- NEXT_DATA ---\n${nextData.slice(0, 30000)}\n\n--- HTML ---\n${readable.slice(0, 12000)}`
+    : readable.slice(0, 35000);
+
+  const aiRes = await extractStructuredRaces(env, raceStub.url, combined, `${meeting.name} — دور ${rIdx + 1}`);
+  const firstRace = aiRes.data?.races?.[0];
+  if (!firstRace || !firstRace.horses?.length) {
+    return { ok: false, error: aiRes.error || "لیست اسب‌های این دور استخراج نشد." };
+  }
+
+  if (!firstRace.roundNumber) firstRace.roundNumber = rIdx + 1;
+  if (!firstRace.time && raceStub.time) firstRace.time = raceStub.time;
+  return { ok: true, race: firstRace };
+}
+
+function slugToTitle(slug) {
+  return String(slug || "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+// ================= بخش ۲: ترکیه (TJK) =================
+
+async function refreshTjkCitiesCache(env, cfg) {
+  const res = await fetchTjkCities(cfg.tjkUrl);
+  if (!res.ok) return res;
+  const now = getTehranNow();
+  const cacheObj = { dateStr: now.dateStr, updatedAt: now.fullStr, cities: res.cities };
   await setJsonKv(env, "cache:tjk_cities", cacheObj);
   return { ok: true, cache: cacheObj };
 }
@@ -430,7 +616,6 @@ async function fetchTjkCities(tjkMainUrl) {
   const cities = [];
   const seenIds = new Set();
 
-  // جستجوی لینک‌های شهرهای فعال امروز در صفحه اصلی برنامه روزانه TJK
   const linkRegex = /<a[^>]+href=["']([^"']*\/TR\/YarisSever\/Info\/Sehir\/GunlukYarisProgrami[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = linkRegex.exec(html)) !== null) {
@@ -442,21 +627,19 @@ async function fetchTjkCities(tjkMainUrl) {
       const sehirAdi = u.searchParams.get("SehirAdi") || "";
       const innerText = m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
       const cityName = (sehirAdi || innerText || `پیست ${cities.length + 1}`).trim();
-      const dedupKey = sehirId || cityName;
-      if (dedupKey && !seenIds.has(dedupKey)) {
-        seenIds.add(dedupKey);
+      const key = sehirId || cityName;
+      if (key && !seenIds.has(key)) {
+        seenIds.add(key);
         cities.push({ id: sehirId, name: cityName, url: u.toString() });
       }
     } catch {}
   }
 
-  // اگر لینک با regex دیگر توی onclick یا مسیر نسبی بود
   if (cities.length === 0) {
     const urlOnlyRegex = /\/TR\/YarisSever\/Info\/Sehir\/GunlukYarisProgrami\?[^"'\s<>]+/gi;
     let uMatch;
     while ((uMatch = urlOnlyRegex.exec(html)) !== null) {
-      const cleanPath = uMatch[0].replace(/&amp;/g, "&");
-      const fullUrl = `https://www.tjk.org${cleanPath}`;
+      const fullUrl = `https://www.tjk.org${uMatch[0].replace(/&amp;/g, "&")}`;
       try {
         const u = new URL(fullUrl);
         const sehirId = u.searchParams.get("SehirId") || "";
@@ -469,15 +652,13 @@ async function fetchTjkCities(tjkMainUrl) {
     }
   }
 
-  // اگر صفحه مستقیم فقط یک پیست داشت
   if (cities.length === 0 && parseTjkHtmlTables(html, "مسابقات ترکیه").length > 0) {
     cities.push({ id: "main", name: "مسابقات امروز ترکیه", url: tjkMainUrl });
   }
 
   if (cities.length === 0) {
-    return { ok: false, error: "امروز مسابقه‌ای در صفحه برنامه روزانه TJK پیدا نشد (یا ساختار صفحه دسترسی نداد)." };
+    return { ok: false, error: "امروز مسابقه‌ای در TJK پیدا نشد." };
   }
-
   return { ok: true, cities };
 }
 
@@ -486,13 +667,10 @@ async function refreshTjkCityRaces(env, cityIdx, city) {
   if (!page.ok) return page;
 
   let races = parseTjkHtmlTables(page.html, city.name);
-
   if (races.length === 0 && hasAiKey(env)) {
     const readable = htmlToReadableText(page.html).slice(0, 40000);
     const aiRes = await extractStructuredRaces(env, city.url, readable, `ترکیه — ${city.name}`);
-    if (aiRes.data?.races?.length) {
-      races = aiRes.data.races;
-    }
+    if (aiRes.data?.races?.length) races = aiRes.data.races;
   }
 
   if (races.length === 0) {
@@ -520,80 +698,51 @@ function parseTjkHtmlTables(html, cityName) {
   let autoRound = 1;
 
   while ((match = tableRegex.exec(html)) !== null) {
-    const tableHtml = match[1];
-    const rowMatches = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+    const rowMatches = [...match[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
     if (rowMatches.length < 2) continue;
 
-    let idxName = -1;
-    let idxOwner = -1;
-    let idxTrainer = -1;
-    let idxJockey = -1;
-    let idxGate = -1;
-    let headerRowIdx = -1;
-
+    let idxName = -1, idxOwner = -1, idxTrainer = -1, idxJockey = -1, idxGate = -1, headerRowIdx = -1;
     for (let r = 0; r < Math.min(rowMatches.length, 3); r++) {
-      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)]
-        .map((c) => cleanCellText(c[1]));
+      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
       if (cells.length < 4) continue;
-
-      const foundName = cells.findIndex((c) => /at\s*[iİı]sm[iİı]/i.test(c));
-      const foundJockey = cells.findIndex((c) => /jokey/i.test(c));
-      const foundOwner = cells.findIndex((c) => /sah[iİı]p/i.test(c));
-      const foundTrainer = cells.findIndex((c) => /antren[oö]r/i.test(c));
-      const foundGate = cells.findIndex((c) => /^st\.?$/i.test(c));
-
-      if (foundName !== -1 && (foundJockey !== -1 || foundOwner !== -1)) {
-        idxName = foundName;
-        idxOwner = foundOwner;
-        idxTrainer = foundTrainer;
-        idxJockey = foundJockey;
-        idxGate = foundGate;
+      const fName = cells.findIndex((c) => /at\s*[iİı]sm[iİı]/i.test(c));
+      const fJockey = cells.findIndex((c) => /jokey/i.test(c));
+      if (fName !== -1 && fJockey !== -1) {
+        idxName = fName;
+        idxJockey = fJockey;
+        idxOwner = cells.findIndex((c) => /sah[iİı]p/i.test(c));
+        idxTrainer = cells.findIndex((c) => /antren[oö]r/i.test(c));
+        idxGate = cells.findIndex((c) => /^st\.?$/i.test(c));
         headerRowIdx = r;
         break;
       }
     }
-
     if (headerRowIdx === -1) continue;
 
-    // استخراج عنوان و ساعت و مسافت کورس از بخش قبل از جدول
-    const preHtml = html.slice(Math.max(0, match.index - 2800), match.index);
-    const preText = cleanCellText(preHtml);
+    const preText = cleanCellText(html.slice(Math.max(0, match.index - 2800), match.index));
     const roundMatches = [...preText.matchAll(/(\d+)\.\s*Ko[sş]u/gi)];
-    const roundNum = roundMatches.length > 0
-      ? parseInt(roundMatches[roundMatches.length - 1][1], 10)
-      : autoRound;
-
+    const roundNum = roundMatches.length ? parseInt(roundMatches[roundMatches.length - 1][1], 10) : autoRound;
     const timeMatches = [...preText.matchAll(/Saat\s*[:：]?\s*(\d{1,2}[:.]\d{2})/gi)];
-    const raceTime = timeMatches.length > 0
-      ? timeMatches[timeMatches.length - 1][1].replace(".", ":")
-      : "";
-
+    const raceTime = timeMatches.length ? timeMatches[timeMatches.length - 1][1].replace(".", ":") : "";
     const distMatches = [...preText.matchAll(/(\d{3,4})\s*(?:m\.?\s*)?(Çim|Kum|Sentetik)/gi)];
     let distance = "";
-    if (distMatches.length > 0) {
-      const lastD = distMatches[distMatches.length - 1];
-      const surf = lastD[2].toLowerCase();
-      const surfFa = surf.includes("çim") ? "چمن" : surf.includes("kum") ? "خاکی" : "سنتتیک";
-      distance = `${lastD[1]} متر ${surfFa}`;
+    if (distMatches.length) {
+      const d = distMatches[distMatches.length - 1];
+      const s = d[2].toLowerCase();
+      distance = `${d[1]} متر ${s.includes("çim") ? "چمن" : s.includes("kum") ? "خاکی" : "سنتتیک"}`;
     }
 
     const horses = [];
     for (let r = headerRowIdx + 1; r < rowMatches.length; r++) {
-      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)]
-        .map((c) => cleanCellText(c[1]));
+      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
       if (cells.length <= idxName) continue;
-
       const rawHorse = cells[idxName] || "";
       if (!rawHorse || /toplam|koşmaz/i.test(rawHorse)) continue;
-
-      const numAndName = /^(\d+)\s*[.\-)]\s*(.+)$/.exec(rawHorse);
-      const horseNum = numAndName ? numAndName[1] : String(horses.length + 1);
-      const horseName = numAndName ? numAndName[2].trim() : rawHorse;
-
+      const numMatch = /^(\d+)\s*[.\-)]\s*(.+)$/.exec(rawHorse);
       horses.push({
-        number: horseNum,
+        number: numMatch ? numMatch[1] : String(horses.length + 1),
         gate: idxGate >= 0 && cells[idxGate] ? cells[idxGate] : "",
-        name: horseName,
+        name: numMatch ? numMatch[2].trim() : rawHorse,
         owner: idxOwner >= 0 && cells[idxOwner] ? cells[idxOwner] : "",
         trainer: idxTrainer >= 0 && cells[idxTrainer] ? cells[idxTrainer] : "",
         jockey: idxJockey >= 0 && cells[idxJockey] ? cells[idxJockey] : ""
@@ -601,17 +750,10 @@ function parseTjkHtmlTables(html, cityName) {
     }
 
     if (horses.length > 0) {
-      races.push({
-        roundNumber: roundNum,
-        title: `پیست ${cityName}`,
-        distance,
-        time: raceTime,
-        horses
-      });
+      races.push({ roundNumber: roundNum, title: `پیست ${cityName}`, distance, time: raceTime, horses });
       autoRound = roundNum + 1;
     }
   }
-
   return races;
 }
 
@@ -625,12 +767,10 @@ function cleanCellText(fragment) {
     .trim();
 }
 
-// ================= منطق سایت ایران (AsbDavani) =================
+// ================= بخش ۱: ایران (AsbDavani) =================
 
 async function refreshAsbdavaniCache(env, cfg) {
-  if (!hasAiKey(env)) {
-    return { ok: false, error: "کلید هوش مصنوعی (GEMINI_API_KEY یا GROQ_API_KEY) ثبت نشده است." };
-  }
+  if (!hasAiKey(env)) return { ok: false, error: "کلید هوش مصنوعی ثبت نشده است." };
   const page = await fetchRawHtml(cfg.asbdavaniUrl);
   if (!page.ok) return page;
 
@@ -640,22 +780,18 @@ async function refreshAsbdavaniCache(env, cfg) {
     ? `--- STRUCTURED_NEXT_DATA ---\n${nextData.slice(0, 45000)}\n\n--- HTML_TEXT ---\n${cleaned.slice(0, 15000)}`
     : cleaned;
 
-  if (combined.length < 220) {
-    return { ok: false, error: "صفحه خالی است یا با جاوااسکریپت لود می‌شود." };
-  }
+  if (combined.length < 220) return { ok: false, error: "صفحه خالی است." };
 
-  const aiRes = await extractStructuredRaces(env, cfg.asbdavaniUrl, combined.slice(0, 60000), "مسابقات اسبدوانی ایران");
-  if (!aiRes.data) {
-    return { ok: false, error: aiRes.error || "خطا در تحلیل داده‌های سایت" };
-  }
+  const aiRes = await extractStructuredRaces(env, cfg.asbdavaniUrl, combined.slice(0, 60000), "مسابقات ایران");
+  if (!aiRes.data) return { ok: false, error: aiRes.error || "خطای تحلیل" };
+
   const races = Array.isArray(aiRes.data.races) ? aiRes.data.races : [];
-  if (races.length === 0) {
-    return { ok: false, error: aiRes.data.note || "هیچ دوری در صفحه پیدا نشد." };
-  }
+  if (races.length === 0) return { ok: false, error: aiRes.data.note || "هیچ دوری پیدا نشد." };
+
   races.sort((a, b) => (Number(a.roundNumber) || 0) - (Number(b.roundNumber) || 0));
   const cacheObj = {
     updatedAt: getTehranNow().fullStr,
-    eventTitle: aiRes.data.eventTitle || "مسابقات اسبدوانی ایران",
+    eventTitle: aiRes.data.eventTitle || "مسابقات ایران",
     siteUrl: cfg.asbdavaniUrl,
     races
   };
@@ -663,7 +799,7 @@ async function refreshAsbdavaniCache(env, cfg) {
   return { ok: true, cache: cacheObj };
 }
 
-// ================= منوها و فرمت نمایش =================
+// ================= منوها و نمایش =================
 
 function formatRaceMessage(eventTitle, siteUrl, race) {
   const roundNum = race.roundNumber || "؟";
@@ -673,9 +809,7 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
 
   const lines = [];
   lines.push(`🏁 <b>${escapeHtml(eventTitle)} — دور ${escapeHtml(roundNum)}</b>`);
-  if (metaParts.length > 0) {
-    lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
-  }
+  if (metaParts.length > 0) lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
   lines.push("");
 
   const horses = Array.isArray(race.horses) ? race.horses : [];
@@ -683,149 +817,120 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
     lines.push("⏳ لیست اسب‌های این دور هنوز ثبت نشده است.");
   } else {
     horses.forEach((h, idx) => {
-      const numLabel = h.number ? `شماره ${h.number}` : "";
-      const gateLabel = h.gate ? `دپار ${h.gate}` : "";
-      const tags = [numLabel, gateLabel].filter(Boolean).join(" / ");
-      const tagText = tags ? ` (${escapeHtml(tags)})` : "";
-
-      lines.push(`<b>${idx + 1}. ${escapeHtml(h.name || "نامشخص")}</b>${tagText}`);
+      const tags = [h.number ? `شماره ${h.number}` : "", h.gate ? `دپار ${h.gate}` : ""].filter(Boolean).join(" / ");
+      lines.push(`<b>${idx + 1}. ${escapeHtml(h.name || "نامشخص")}</b>${tags ? ` (${escapeHtml(tags)})` : ""}`);
       lines.push(`👤 مالک: ${escapeHtml(h.owner || "نامشخص")}`);
       lines.push(`🧑‍🏫 مربی: ${escapeHtml(h.trainer || "نامشخص")}`);
       lines.push(`🏇 چابکسوار: ${escapeHtml(h.jockey || "نامشخص")}`);
       lines.push("");
     });
   }
-
   lines.push(`🔗 <a href="${escapeHtml(siteUrl)}">مشاهده در سایت</a>`);
   return lines.join("\n").trim();
 }
 
 async function editToIranRoundsMenu(env, chatId, msgId, cache, showRefreshBtn) {
   const rows = buildRoundRows(cache.races || [], "round:asbdavani:");
-  if (showRefreshBtn) {
-    rows.push([{ text: "🔄 بروزرسانی مجدد ایران", callback_data: "admin_refresh:asbdavani" }]);
-  }
+  if (showRefreshBtn) rows.push([{ text: "🔄 بروزرسانی مجدد ایران", callback_data: "admin_refresh:asbdavani" }]);
   rows.push([{ text: "🔙 بازگشت", callback_data: "back_sites" }]);
-
-  const text =
-    `🇮🇷 <b>${escapeHtml(cache.eventTitle)}</b>\n` +
-    `🕒 آخرین بروزرسانی: ${escapeHtml(cache.updatedAt || "امروز")}\n\n` +
-    "👇 روی شماره <b>دور</b> موردنظر بزنید:";
-  await editMsg(env.BOT_TOKEN, chatId, msgId, text, { inline_keyboard: rows });
+  await editMsg(env.BOT_TOKEN, chatId, msgId, `🇮🇷 <b>${escapeHtml(cache.eventTitle)}</b>\n🕒 ${escapeHtml(cache.updatedAt)}\n\n👇 روی شماره <b>دور</b> بزنید:`, { inline_keyboard: rows });
 }
 
 async function editToTjkCitiesMenu(env, chatId, msgId, tjkCache, showRefreshBtn) {
-  const rows = [];
-  const cities = tjkCache.cities || [];
-  for (let i = 0; i < cities.length; i += 2) {
-    const row = [{ text: `🏟 ${cities[i].name}`, callback_data: `tjk_city:${i}` }];
-    if (i + 1 < cities.length) {
-      row.push({ text: `🏟 ${cities[i + 1].name}`, callback_data: `tjk_city:${i + 1}` });
-    }
-    rows.push(row);
-  }
-  if (showRefreshBtn) {
-    rows.push([{ text: "🔄 بروزرسانی شهرهای ترکیه", callback_data: "admin_refresh:tjk" }]);
-  }
+  const rows = buildChunkedButtons(tjkCache.cities || [], (c, i) => ({ text: `🏟 ${c.name}`, callback_data: `tjk_city:${i}` }));
+  if (showRefreshBtn) rows.push([{ text: "🔄 بروزرسانی شهرهای ترکیه", callback_data: "admin_refresh:tjk" }]);
   rows.push([{ text: "🔙 بازگشت", callback_data: "back_sites" }]);
-
-  const text =
-    `🇹🇷 <b>مسابقات امروز ترکیه (TJK)</b>\n` +
-    `🕒 بروزرسانی: ${escapeHtml(tjkCache.updatedAt || "امروز")}\n\n` +
-    "👇 پیست / شهر موردنظر را انتخاب کنید:";
-  await editMsg(env.BOT_TOKEN, chatId, msgId, text, { inline_keyboard: rows });
+  await editMsg(env.BOT_TOKEN, chatId, msgId, `🇹🇷 <b>مسابقات امروز ترکیه (TJK)</b>\n🕒 ${escapeHtml(tjkCache.updatedAt)}\n\n👇 پیست / شهر موردنظر را انتخاب کنید:`, { inline_keyboard: rows });
 }
 
 async function editToTjkRoundsMenu(env, chatId, msgId, cityIdx, cityCache, showRefreshBtn) {
   const rows = buildRoundRows(cityCache.races || [], `tjk_round:${cityIdx}:`);
-  if (showRefreshBtn) {
-    rows.push([{ text: `🔄 بروزرسانی ${cityCache.cityName}`, callback_data: `admin_refresh_tjk_city:${cityIdx}` }]);
-  }
+  if (showRefreshBtn) rows.push([{ text: `🔄 بروزرسانی ${cityCache.cityName}`, callback_data: `admin_refresh_tjk_city:${cityIdx}` }]);
   rows.push([{ text: "🔙 بازگشت به شهرهای ترکیه", callback_data: "back_tjk_cities" }]);
-
-  const text =
-    `🇹🇷 <b>${escapeHtml(cityCache.eventTitle)}</b>\n` +
-    `🕒 بروزرسانی: ${escapeHtml(cityCache.updatedAt || "امروز")}\n\n` +
-    "👇 روی شماره <b>دور</b> موردنظر بزنید:";
-  await editMsg(env.BOT_TOKEN, chatId, msgId, text, { inline_keyboard: rows });
+  await editMsg(env.BOT_TOKEN, chatId, msgId, `🇹🇷 <b>${escapeHtml(cityCache.eventTitle)}</b>\n🕒 ${escapeHtml(cityCache.updatedAt)}\n\n👇 روی شماره <b>دور</b> بزنید:`, { inline_keyboard: rows });
 }
 
-function buildRoundRows(races, prefix) {
+async function editToIntlMeetingsMenu(env, chatId, msgId, intlCache, showRefreshBtn) {
+  const rows = buildChunkedButtons(intlCache.meetings || [], (m, i) => ({ text: `🏟 ${m.name} (${m.races.length})`, callback_data: `intl_city:${i}` }));
+  if (showRefreshBtn) rows.push([{ text: "🔄 بروزرسانی لیست اروپا", callback_data: "admin_refresh:intl" }]);
+  rows.push([{ text: "🔙 بازگشت", callback_data: "back_sites" }]);
+  await editMsg(env.BOT_TOKEN, chatId, msgId, `🌍 <b>مسابقات اروپا و بین‌الملل</b>\n🕒 ${escapeHtml(intlCache.updatedAt)}\n\n👇 پیست موردنظر را انتخاب کنید:`, { inline_keyboard: rows });
+}
+
+async function editToIntlRacesMenu(env, chatId, msgId, mIdx, meeting) {
+  const rows = buildChunkedButtons(meeting.races || [], (r, i) => ({
+    text: `🏁 دور ${i + 1}${r.time ? ` (${r.time})` : ""}`,
+    callback_data: `intl_round:${mIdx}:${i}`
+  }));
+  rows.push([{ text: "🔙 بازگشت به پیست‌های اروپا", callback_data: "back_intl_cities" }]);
+  await editMsg(env.BOT_TOKEN, chatId, msgId, `🌍 <b>پیست ${escapeHtml(meeting.name)}</b>\n\n👇 روی شماره <b>دور</b> بزنید:`, { inline_keyboard: rows });
+}
+
+function buildChunkedButtons(list, mapper) {
   const rows = [];
-  for (let i = 0; i < races.length; i += 2) {
-    const row = [];
-    const r1 = races[i];
-    row.push({
-      text: `🏁 دور ${r1.roundNumber || i + 1}${r1.time ? ` (${r1.time})` : ""}`,
-      callback_data: `${prefix}${i}`
-    });
-    if (i + 1 < races.length) {
-      const r2 = races[i + 1];
-      row.push({
-        text: `🏁 دور ${r2.roundNumber || i + 2}${r2.time ? ` (${r2.time})` : ""}`,
-        callback_data: `${prefix}${i + 1}`
-      });
-    }
+  for (let i = 0; i < list.length; i += 2) {
+    const row = [mapper(list[i], i)];
+    if (i + 1 < list.length) row.push(mapper(list[i + 1], i + 1));
     rows.push(row);
   }
   return rows;
 }
 
+function buildRoundRows(races, prefix) {
+  return buildChunkedButtons(races, (r, i) => ({
+    text: `🏁 دور ${r.roundNumber || i + 1}${r.time ? ` (${r.time})` : ""}`,
+    callback_data: `${prefix}${i}`
+  }));
+}
+
 async function sendPublicSitesMenu(env, chatId) {
   await tg(env.BOT_TOKEN, "sendMessage", {
     chat_id: chatId,
-    text: "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nکشور / سایت موردنظر را انتخاب کنید:",
+    text: "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nمنطقه / سایت موردنظر را انتخاب کنید:",
     parse_mode: "HTML",
     reply_markup: buildPublicSitesMarkup()
   });
 }
 
 async function editToPublicSitesMenu(env, chatId, msgId) {
-  await editMsg(
-    env.BOT_TOKEN,
-    chatId,
-    msgId,
-    "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nکشور / سایت موردنظر را انتخاب کنید:",
-    buildPublicSitesMarkup()
-  );
+  await editMsg(env.BOT_TOKEN, chatId, msgId, "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nمنطقه / سایت موردنظر را انتخاب کنید:", buildPublicSitesMarkup());
 }
 
 function buildPublicSitesMarkup() {
   return {
     inline_keyboard: [
       [{ text: "🇮🇷 مسابقات ایران (asbdavani.app)", callback_data: "site:asbdavani" }],
-      [{ text: "🇹🇷 مسابقات ترکیه (tjk.org)", callback_data: "site:tjk" }]
+      [{ text: "🇹🇷 مسابقات ترکیه (tjk.org)", callback_data: "site:tjk" }],
+      [{ text: "🌍 اروپا و بین‌الملل (UK/EU/US)", callback_data: "site:intl" }]
     ]
   };
 }
 
 async function sendOwnerPanel(env, chatId, cfg) {
-  const asbCache = await getJsonKv(env, "cache:asbdavani");
-  const tjkCache = await getJsonKv(env, "cache:tjk_cities");
+  const asb = await getJsonKv(env, "cache:asbdavani");
+  const tjk = await getJsonKv(env, "cache:tjk_cities");
+  const intl = await getJsonKv(env, "cache:intl_meetings");
   await tg(env.BOT_TOKEN, "sendMessage", {
     chat_id: chatId,
-    text: buildOwnerPanelText(cfg, asbCache, tjkCache),
+    text: buildOwnerPanelText(cfg, asb, tjk, intl),
     parse_mode: "HTML",
     reply_markup: buildOwnerPanelMarkup(cfg)
   });
 }
 
 async function editToOwnerPanel(env, chatId, msgId, cfg) {
-  const asbCache = await getJsonKv(env, "cache:asbdavani");
-  const tjkCache = await getJsonKv(env, "cache:tjk_cities");
-  await editMsg(env.BOT_TOKEN, chatId, msgId, buildOwnerPanelText(cfg, asbCache, tjkCache), buildOwnerPanelMarkup(cfg));
+  const asb = await getJsonKv(env, "cache:asbdavani");
+  const tjk = await getJsonKv(env, "cache:tjk_cities");
+  const intl = await getJsonKv(env, "cache:intl_meetings");
+  await editMsg(env.BOT_TOKEN, chatId, msgId, buildOwnerPanelText(cfg, asb, tjk, intl), buildOwnerPanelMarkup(cfg));
 }
 
-function buildOwnerPanelText(cfg, asbCache, tjkCache) {
-  const groupText = cfg.targetChatId
-    ? `✅ ${escapeHtml(cfg.targetChatTitle)}`
-    : "❌ ثبت نشده (در گروه <b>/setgroup</b> بفرستید)";
-  const iranText = asbCache?.races?.length ? `✅ ${asbCache.races.length} دور` : "خالی";
-  const trText = tjkCache?.cities?.length ? `✅ ${tjkCache.cities.length} شهر` : "خالی";
+function buildOwnerPanelText(cfg, asb, tjk, intl) {
+  const groupText = cfg.targetChatId ? `✅ ${escapeHtml(cfg.targetChatTitle)}` : "❌ ثبت نشده (<b>/setgroup</b>)";
   return (
     "🐎 <b>پنل مدیریت ربات کورس‌ها</b>\n\n" +
     `👥 <b>گروه مقصد:</b> ${groupText}\n` +
-    `🇮🇷 <b>کش ایران:</b> ${iranText}  |  🇹🇷 <b>کش ترکیه:</b> ${trText}\n` +
+    `🇮🇷 ایران: ${asb?.races?.length || 0} دور | 🇹🇷 ترکیه: ${tjk?.cities?.length || 0} شهر | 🌍 اروپا: ${intl?.meetings?.length || 0} پیست\n` +
     `⏰ <b>ساعت خودکار:</b> ${cfg.scheduleTime} (${cfg.autoSendEnabled ? "روشن ✅" : "خاموش ❌"})`
   );
 }
@@ -834,12 +939,14 @@ function buildOwnerPanelMarkup(cfg) {
   return {
     inline_keyboard: [
       [
-        { text: "🇮🇷 دورهای ایران", callback_data: "site:asbdavani" },
-        { text: "🇹🇷 پیست‌های ترکیه", callback_data: "site:tjk" }
+        { text: "🇮🇷 ایران", callback_data: "site:asbdavani" },
+        { text: "🇹🇷 ترکیه", callback_data: "site:tjk" },
+        { text: "🌍 اروپا", callback_data: "site:intl" }
       ],
       [
         { text: "🔄 آپدیت ایران", callback_data: "admin_refresh:asbdavani" },
-        { text: "🔄 آپدیت ترکیه", callback_data: "admin_refresh:tjk" }
+        { text: "🔄 آپدیت ترکیه", callback_data: "admin_refresh:tjk" },
+        { text: "🔄 آپدیت اروپا", callback_data: "admin_refresh:intl" }
       ],
       [{ text: "📢 ارسال منو به گروه", callback_data: "admin_send_group" }],
       [
@@ -851,7 +958,7 @@ function buildOwnerPanelMarkup(cfg) {
   };
 }
 
-// ================= ابزارهای دریافت و هوش مصنوعی =================
+// ================= توابع پایه =================
 
 async function fetchRawHtml(url) {
   try {
@@ -860,12 +967,11 @@ async function fetchRawHtml(url) {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "tr-TR,tr;q=0.9,fa-IR,fa;q=0.8,en-US;q=0.7"
+        "Accept-Language": "en-GB,en;q=0.9,fa-IR,fa;q=0.8,tr-TR;q=0.7"
       }
     });
     if (!res.ok) return { ok: false, error: `سایت پاسخ نداد (کد ${res.status})` };
-    const html = await res.text();
-    return { ok: true, html };
+    return { ok: true, html: await res.text() };
   } catch (err) {
     return { ok: false, error: `خطای شبکه: ${err.message}` };
   }
@@ -885,8 +991,7 @@ function extractNextDataText(html) {
   while (true) {
     const start = html.indexOf(marker, pos);
     if (start === -1) break;
-    let i = start + marker.length;
-    let escaped = false;
+    let i = start + marker.length, escaped = false;
     while (i < html.length) {
       const ch = html[i];
       if (escaped) escaped = false;
@@ -926,18 +1031,18 @@ function htmlToReadableText(html) {
 
 async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
   const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی هستی.
-تمامی کورس‌ها (دور ۱، دور ۲، دور ۳، ... تا آخر) را کامل از متن استخراج کن و دقیقاً فقط یک JSON معتبر برگردان:
+تمامی کورس‌ها (دور ۱ تا آخر) را کامل از متن استخراج کن و دقیقاً فقط یک JSON معتبر برگردان:
 {
   "eventTitle": "${defaultTitle}",
   "races": [
     {
       "roundNumber": 1,
       "title": "عنوان یا کلاس و نژاد کورس",
-      "distance": "مثلاً 1200 متر",
+      "distance": "مسافت (به فارسی بنویس)",
       "time": "ساعت شروع یا خالی",
       "horses": [
         {
-          "number": "شماره پیراهن یا ردیف",
+          "number": "شماره اسب",
           "gate": "شماره دپار یا خالی",
           "name": "نام اسب",
           "owner": "نام مالک",
@@ -947,12 +1052,12 @@ async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
       ]
     }
   ],
-  "note": "اگر جدول اسب‌ها نبود توضیح کوتاه"
+  "note": "توضیح کوتاه اگر جدولی نبود"
 }
 قوانین مهم:
-1. اگر متن فارسی است و ستون «مالک / مربی / چابکسوار» با · جدا شده، به ترتیب اول مالک، دوم مربی و سوم چابکسوار است.
-2. اگر متن ترکی (TJK) است: At İsmi=اسم اسب، Sahip=مالک، Antrenör=مربی، Jokey=چابکسوار، St=دپار.
-3. هیچ اسب یا اسمی را از خودت نساز و همه دورها را کامل قرار بده.`;
+1. ستون «مالک / مربی / چابکسوار» در سایت ایرانی با · جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است.
+2. در سایت‌های انگلیسی/بین‌المللی: Owner=مالک، Trainer (T:)=مربی، Jockey (J:)=چابکسوار، Draw=دپار.
+3. هیچ اسب یا اسمی را از خودت نساز! اگر مالک یا موردی در متن نبود مقدارش را "" بگذار.`;
 
   const user = `آدرس: ${siteUrl}\n\nداده‌های صفحه:\n${rawText}`;
   const res = await callBestAi(env, sys, user, 8192, true);
@@ -980,10 +1085,8 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, jsonMode = f
   let lastError = null;
 
   if (env.GEMINI_API_KEY) {
-    const geminiModels = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
-    for (const model of geminiModels) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-      const res = await fetch(url, {
+    for (const model of ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]) {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "x-goog-api-key": env.GEMINI_API_KEY.trim(), "Content-Type": "application/json" },
         body: JSON.stringify({
