@@ -21,7 +21,7 @@ export default {
       const intl = await getJsonKv(env, "cache:intl_meetings");
       return jsonRes({
         ok: true,
-        bot: "Racing Bot v4.0 (Iran + Turkey + Europe/Intl)",
+        bot: "Racing Bot v4.1 (Full Rounds Fixed)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -37,18 +37,6 @@ export default {
       return handleSetup(env, url);
     }
 
-    if (request.method === "GET" && url.pathname === "/debug-unibet") {
-      const expected = env.SETUP_KEY || "1234";
-      if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
-      const page = await fetchRawHtml("https://www.unibet.nl/betting/racing");
-      return jsonRes({
-        ok: page.ok,
-        error: page.error || null,
-        htmlLength: page.html?.length || 0,
-        preview: htmlToReadableText(page.html || "").slice(0, 400)
-      });
-    }
-
     if (request.method === "GET" && url.pathname === "/debug-intl") {
       const expected = env.SETUP_KEY || "1234";
       if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
@@ -58,7 +46,7 @@ export default {
         ok: res.ok,
         error: res.error || null,
         meetingsCount: res.meetings?.length || 0,
-        meetings: (res.meetings || []).slice(0, 8)
+        meetings: (res.meetings || []).map((m) => ({ name: m.name, racesCount: m.races.length, times: m.races.map((r) => r.time) }))
       });
     }
 
@@ -211,7 +199,7 @@ async function handleCallback(env, ctx, cb) {
   const isOwner = isBotOwner(env, cfg, cb.from.id);
   const isPrivateOwner = isOwner && msg.chat.type === "private";
 
-  // --- ۱. ایران (asbdavani.app) ---
+  // --- ۱. ایران ---
   if (data === "site:asbdavani") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     let cache = await getJsonKv(env, "cache:asbdavani");
@@ -243,7 +231,7 @@ async function handleCallback(env, ctx, cb) {
     return;
   }
 
-  // --- ۲. ترکیه (tjk.org) ---
+  // --- ۲. ترکیه ---
   if (data === "site:tjk" || data === "back_tjk_cities") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     const today = getTehranNow().dateStr;
@@ -300,7 +288,7 @@ async function handleCallback(env, ctx, cb) {
     return;
   }
 
-  // --- ۳. اروپا و بین‌الملل (SportingLife / AtTheRaces) ---
+  // --- ۳. اروپا و بین‌الملل ---
   if (data === "site:intl" || data === "back_intl_cities") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     const today = getTehranNow().dateStr;
@@ -357,7 +345,7 @@ async function handleCallback(env, ctx, cb) {
       await setJsonKv(env, cacheKey, raceCache);
     }
 
-    const msgText = formatRaceMessage(`مسابقات بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race);
+    const msgText = formatRaceMessage(`اروپا/بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race);
     await sendLongText(env.BOT_TOKEN, chatId, msgText);
     return;
   }
@@ -477,11 +465,7 @@ async function refreshIntlMeetingsCache(env, cfg) {
   const res = await fetchIntlMeetings(cfg.intlUrl);
   if (!res.ok) return res;
   const now = getTehranNow();
-  const cacheObj = {
-    dateStr: now.dateStr,
-    updatedAt: now.fullStr,
-    meetings: res.meetings
-  };
+  const cacheObj = { dateStr: now.dateStr, updatedAt: now.fullStr, meetings: res.meetings };
   await setJsonKv(env, "cache:intl_meetings", cacheObj);
   return { ok: true, cache: cacheObj };
 }
@@ -501,20 +485,54 @@ async function fetchIntlMeetings(primaryUrl) {
 
   return {
     ok: false,
-    error: page.ok
-      ? "مسابقه‌ای در صفحه اروپا/بین‌الملل یافت نشد (احتمالاً ساختار صفحه نیاز به مرورگر دارد)."
-      : page.error
+    error: page.ok ? "مسابقه‌ای در صفحه اروپا/بین‌الملل یافت نشد." : page.error
   };
 }
 
 function parseSportingLifeMeetings(html) {
   const meetingsMap = new Map();
-  const urlRegex = /\/racing\/racecards\/(\d{4}-\d{2}-\d{2})\/([a-z0-9-]+)\/racecard\/(\d+)\/([a-z0-9-]+)/gi;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+
+  // ۱. استخراج از __NEXT_DATA__ در صورت وجود
+  const nextScript = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (nextScript && nextScript[1]) {
+    try {
+      const parsed = JSON.parse(nextScript[1]);
+      const foundMeetings = [];
+      collectMeetingsFromJson(parsed, foundMeetings);
+      for (const mt of foundMeetings) {
+        const slug = mt.slug;
+        if (!meetingsMap.has(slug)) {
+          meetingsMap.set(slug, { name: mt.name, slug, races: [], seenIds: new Set() });
+        }
+        const entry = meetingsMap.get(slug);
+        for (const r of mt.races) {
+          if (!entry.seenIds.has(r.id)) {
+            entry.seenIds.add(r.id);
+            entry.races.push(r);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // ۲. استخراج تکمیلی از همه لینک‌های racecards و results در HTML
+  const urlRegex = /\/racing\/(?:racecards|results)\/(\d{4}-\d{2}-\d{2})\/([a-z0-9-]+)\/(?:racecard\/)?(\d+)\/([a-z0-9-]+)/gi;
   let m;
+  const allMatches = [];
   while ((m = urlRegex.exec(html)) !== null) {
-    const trackSlug = m[2];
-    const raceId = m[3];
-    const fullUrl = `https://www.sportinglife.com${m[0]}`;
+    allMatches.push(m);
+  }
+
+  const hasToday = allMatches.some((x) => x[1] === todayUtc);
+  for (const match of allMatches) {
+    const datePart = match[1];
+    if (hasToday && datePart !== todayUtc) continue;
+
+    const trackSlug = match[2];
+    const raceId = match[3];
+    const raceSlug = match[4];
+    const canonicalUrl = `https://www.sportinglife.com/racing/racecards/${datePart}/${trackSlug}/racecard/${raceId}/${raceSlug}`;
     const trackName = slugToTitle(trackSlug);
 
     if (!meetingsMap.has(trackSlug)) {
@@ -523,20 +541,52 @@ function parseSportingLifeMeetings(html) {
     const meeting = meetingsMap.get(trackSlug);
     if (!meeting.seenIds.has(raceId)) {
       meeting.seenIds.add(raceId);
-      const afterSnippet = html.slice(m.index, Math.min(html.length, m.index + 300));
-      const timeMatch = /(\d{1,2}:\d{2})/.exec(afterSnippet);
-      meeting.races.push({
-        id: raceId,
-        time: timeMatch ? timeMatch[1] : "",
-        url: fullUrl
-      });
+      const around = html.slice(Math.max(0, match.index - 120), Math.min(html.length, match.index + 260));
+      const timeMatch = /\b([012]?\d:[0-5]\d)\b/.exec(around);
+      meeting.races.push({ id: raceId, time: timeMatch ? timeMatch[1] : "", url: canonicalUrl });
     }
   }
 
   return [...meetingsMap.values()]
-    .map((x) => ({ name: x.name, slug: x.slug, races: x.races }))
+    .map((x) => ({
+      name: x.name,
+      slug: x.slug,
+      races: x.races.sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99"))
+    }))
     .filter((x) => x.races.length > 0)
-    .slice(0, 20);
+    .slice(0, 30);
+}
+
+function collectMeetingsFromJson(node, out) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectMeetingsFromJson(item, out);
+    return;
+  }
+  if (Array.isArray(node.races) && (node.meeting_summary || node.course || node.name)) {
+    const courseName = node.meeting_summary?.course?.name || node.course?.name || node.name || "";
+    const dateStr = node.meeting_summary?.date || node.date || new Date().toISOString().slice(0, 10);
+    const slug = String(courseName).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (courseName && slug) {
+      const races = [];
+      for (const r of node.races) {
+        const rs = r.race_summary || r;
+        const raceId = String(rs.race_card_id || rs.id || "");
+        const rName = String(rs.name || "race").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        if (raceId) {
+          races.push({
+            id: raceId,
+            time: rs.time || "",
+            url: `https://www.sportinglife.com/racing/racecards/${dateStr}/${slug}/racecard/${raceId}/${rName || "race"}`
+          });
+        }
+      }
+      if (races.length > 0) out.push({ name: courseName, slug, races });
+    }
+  }
+  for (const val of Object.values(node)) {
+    if (val && typeof val === "object") collectMeetingsFromJson(val, out);
+  }
 }
 
 function parseAtrMeetings(html) {
@@ -560,15 +610,26 @@ function parseAtrMeetings(html) {
     }
   }
   return [...meetingsMap.values()]
-    .map((x) => ({ name: x.name, slug: x.slug, races: x.races }))
+    .map((x) => ({
+      name: x.name,
+      slug: x.slug,
+      races: x.races.sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99"))
+    }))
     .filter((x) => x.races.length > 0)
-    .slice(0, 20);
+    .slice(0, 30);
 }
 
 async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
   const page = await fetchRawHtml(raceStub.url);
   if (!page.ok) return page;
 
+  // ۱. استخراج مستقیم از __NEXT_DATA__ (سریع و بدون محدودیت توکن)
+  const directRace = parseSportingLifeRaceFromNextData(page.html, meeting.name, raceStub, rIdx);
+  if (directRace && directRace.horses.length > 0) {
+    return { ok: true, race: directRace };
+  }
+
+  // ۲. پشتیبان هوش مصنوعی
   if (!hasAiKey(env)) {
     return { ok: false, error: "کلید هوش مصنوعی ثبت نشده است." };
   }
@@ -588,6 +649,54 @@ async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
   if (!firstRace.roundNumber) firstRace.roundNumber = rIdx + 1;
   if (!firstRace.time && raceStub.time) firstRace.time = raceStub.time;
   return { ok: true, race: firstRace };
+}
+
+function parseSportingLifeRaceFromNextData(html, meetingName, raceStub, rIdx) {
+  const m = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (!m || !m[1]) return null;
+  try {
+    const root = JSON.parse(m[1]);
+    const found = { rides: null, summary: null };
+    findRacePayload(root, found);
+    if (!Array.isArray(found.rides) || found.rides.length === 0) return null;
+
+    const horses = found.rides.map((ride, idx) => ({
+      number: String(ride.cloth_number ?? ride.saddle_cloth ?? idx + 1),
+      gate: ride.draw_number ? String(ride.draw_number) : "",
+      name: ride.horse?.name || ride.horse_name || "نامشخص",
+      owner: ride.owner?.name || ride.owner_name || "",
+      trainer: ride.trainer?.name || ride.trainer_name || "",
+      jockey: ride.jockey?.name || ride.jockey_name || ""
+    }));
+
+    return {
+      roundNumber: rIdx + 1,
+      title: found.summary?.name || `پیست ${meetingName}`,
+      distance: found.summary?.distance || "",
+      time: found.summary?.time || raceStub.time || "",
+      horses
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findRacePayload(node, found) {
+  if (!node || typeof node !== "object") return;
+  if (!found.summary && node.race_summary && node.race_summary.name) {
+    found.summary = node.race_summary;
+  }
+  if (!found.rides && Array.isArray(node.rides) && node.rides.length > 0 && node.rides[0]?.horse) {
+    found.rides = node.rides;
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) findRacePayload(item, found);
+  } else {
+    for (const val of Object.values(node)) {
+      if (val && typeof val === "object") findRacePayload(val, found);
+    }
+  }
 }
 
 function slugToTitle(slug) {
@@ -693,67 +802,63 @@ async function refreshTjkCityRaces(env, cityIdx, city) {
 
 function parseTjkHtmlTables(html, cityName) {
   const races = [];
-  const tableRegex = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
-  let match;
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch;
+  let currentRace = null;
+  let cols = null;
   let autoRound = 1;
 
-  while ((match = tableRegex.exec(html)) !== null) {
-    const rowMatches = [...match[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
-    if (rowMatches.length < 2) continue;
+  while ((trMatch = trRegex.exec(html)) !== null) {
+    const cells = [...trMatch[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
+    if (cells.length === 0) continue;
 
-    let idxName = -1, idxOwner = -1, idxTrainer = -1, idxJockey = -1, idxGate = -1, headerRowIdx = -1;
-    for (let r = 0; r < Math.min(rowMatches.length, 3); r++) {
-      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
-      if (cells.length < 4) continue;
-      const fName = cells.findIndex((c) => /at\s*[iİı]sm[iİı]/i.test(c));
-      const fJockey = cells.findIndex((c) => /jokey/i.test(c));
-      if (fName !== -1 && fJockey !== -1) {
-        idxName = fName;
-        idxJockey = fJockey;
-        idxOwner = cells.findIndex((c) => /sah[iİı]p/i.test(c));
-        idxTrainer = cells.findIndex((c) => /antren[oö]r/i.test(c));
-        idxGate = cells.findIndex((c) => /^st\.?$/i.test(c));
-        headerRowIdx = r;
-        break;
+    const fName = cells.findIndex((c) => /at\s*[iİı]sm[iİı]/i.test(c));
+    const fJockey = cells.findIndex((c) => /jokey/i.test(c));
+    if (cells.length >= 4 && fName !== -1 && fJockey !== -1) {
+      if (currentRace && currentRace.horses.length > 0) races.push(currentRace);
+
+      cols = {
+        name: fName,
+        jockey: fJockey,
+        owner: cells.findIndex((c) => /sah[iİı]p/i.test(c)),
+        trainer: cells.findIndex((c) => /antren[oö]r/i.test(c)),
+        gate: cells.findIndex((c) => /^st\.?$/i.test(c))
+      };
+
+      const preText = cleanCellText(html.slice(Math.max(0, trMatch.index - 5500), trMatch.index));
+      const roundMatches = [...preText.matchAll(/(\d+)\.\s*Ko[sş]u/gi)];
+      const roundNum = roundMatches.length ? parseInt(roundMatches[roundMatches.length - 1][1], 10) : autoRound;
+      const timeMatches = [...preText.matchAll(/Saat\s*[:：]?\s*(\d{1,2}[:.]\d{2})/gi)];
+      const raceTime = timeMatches.length ? timeMatches[timeMatches.length - 1][1].replace(".", ":") : "";
+      const distMatches = [...preText.matchAll(/(\d{3,4})\s*(?:m\.?\s*)?(Çim|Kum|Sentetik)/gi)];
+      let distance = "";
+      if (distMatches.length) {
+        const d = distMatches[distMatches.length - 1];
+        const s = d[2].toLowerCase();
+        distance = `${d[1]} متر ${s.includes("çim") ? "چمن" : s.includes("kum") ? "خاکی" : "سنتتیک"}`;
       }
-    }
-    if (headerRowIdx === -1) continue;
 
-    const preText = cleanCellText(html.slice(Math.max(0, match.index - 2800), match.index));
-    const roundMatches = [...preText.matchAll(/(\d+)\.\s*Ko[sş]u/gi)];
-    const roundNum = roundMatches.length ? parseInt(roundMatches[roundMatches.length - 1][1], 10) : autoRound;
-    const timeMatches = [...preText.matchAll(/Saat\s*[:：]?\s*(\d{1,2}[:.]\d{2})/gi)];
-    const raceTime = timeMatches.length ? timeMatches[timeMatches.length - 1][1].replace(".", ":") : "";
-    const distMatches = [...preText.matchAll(/(\d{3,4})\s*(?:m\.?\s*)?(Çim|Kum|Sentetik)/gi)];
-    let distance = "";
-    if (distMatches.length) {
-      const d = distMatches[distMatches.length - 1];
-      const s = d[2].toLowerCase();
-      distance = `${d[1]} متر ${s.includes("çim") ? "چمن" : s.includes("kum") ? "خاکی" : "سنتتیک"}`;
+      currentRace = { roundNumber: roundNum, title: `پیست ${cityName}`, distance, time: raceTime, horses: [] };
+      autoRound = roundNum + 1;
+      continue;
     }
 
-    const horses = [];
-    for (let r = headerRowIdx + 1; r < rowMatches.length; r++) {
-      const cells = [...rowMatches[r][1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
-      if (cells.length <= idxName) continue;
-      const rawHorse = cells[idxName] || "";
-      if (!rawHorse || /toplam|koşmaz/i.test(rawHorse)) continue;
+    if (currentRace && cols && cells.length > cols.name) {
+      const rawHorse = cells[cols.name] || "";
+      if (!rawHorse || /toplam|koşmaz|at\s*[iİı]sm/i.test(rawHorse)) continue;
       const numMatch = /^(\d+)\s*[.\-)]\s*(.+)$/.exec(rawHorse);
-      horses.push({
-        number: numMatch ? numMatch[1] : String(horses.length + 1),
-        gate: idxGate >= 0 && cells[idxGate] ? cells[idxGate] : "",
+      currentRace.horses.push({
+        number: numMatch ? numMatch[1] : String(currentRace.horses.length + 1),
+        gate: cols.gate >= 0 && cells[cols.gate] ? cells[cols.gate] : "",
         name: numMatch ? numMatch[2].trim() : rawHorse,
-        owner: idxOwner >= 0 && cells[idxOwner] ? cells[idxOwner] : "",
-        trainer: idxTrainer >= 0 && cells[idxTrainer] ? cells[idxTrainer] : "",
-        jockey: idxJockey >= 0 && cells[idxJockey] ? cells[idxJockey] : ""
+        owner: cols.owner >= 0 && cells[cols.owner] ? cells[cols.owner] : "",
+        trainer: cols.trainer >= 0 && cells[cols.trainer] ? cells[cols.trainer] : "",
+        jockey: cols.jockey >= 0 && cells[cols.jockey] ? cells[cols.jockey] : ""
       });
     }
-
-    if (horses.length > 0) {
-      races.push({ roundNumber: roundNum, title: `پیست ${cityName}`, distance, time: raceTime, horses });
-      autoRound = roundNum + 1;
-    }
   }
+
+  if (currentRace && currentRace.horses.length > 0) races.push(currentRace);
   return races;
 }
 
