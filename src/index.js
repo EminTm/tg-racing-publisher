@@ -32,7 +32,7 @@ export default {
       const cfg = await getConfig(env);
       return jsonRes({
         ok: true,
-        bot: "Horse Racing Auto-Publisher v1.1",
+        bot: "Horse Racing Auto-Publisher v1.2",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -271,25 +271,95 @@ async function publishSingleSite(env, site, targetChatId, notifyOwnerChatId, sit
   }
 
   if (!hasAiKey(env)) {
-    const msg = "❌ کلید هوش مصنوعی (GROQ_API_KEY یا GEMINI_API_KEY) در کلودفلر ثبت نشده است.";
+    const msg = "❌ کلید هوش مصنوعی (GEMINI_API_KEY یا GROQ_API_KEY) در کلودفلر ثبت نشده است.";
     if (notifyOwnerChatId) await sendText(env.BOT_TOKEN, notifyOwnerChatId, msg);
     return;
   }
 
-  const aiRes = await extractRacesWithAi(env, site, scraped.text, siteIndex);
-  if (!aiRes.text) {
+  const aiRes = await extractStructuredRaces(env, site, scraped.text, siteIndex);
+  if (!aiRes.data) {
     if (notifyOwnerChatId) {
-      await sendText(env.BOT_TOKEN, notifyOwnerChatId, `❌ خطای هوش مصنوعی برای ${escapeHtml(site.name)}: ${escapeHtml(aiRes.error || "نامشخص")}`);
+      await sendText(
+        env.BOT_TOKEN,
+        notifyOwnerChatId,
+        `❌ خطای هوش مصنوعی برای ${escapeHtml(site.name)}: ${escapeHtml(aiRes.error || "نامشخص")}`
+      );
     }
     return;
   }
 
-  const header = `🐎 <b>${escapeHtml(site.name)}</b>\n🔗 ${escapeHtml(site.url)}\n\n`;
-  await sendLongText(env.BOT_TOKEN, targetChatId, header + aiRes.text);
+  const data = aiRes.data;
+  const races = Array.isArray(data.races) ? data.races : [];
+
+  if (races.length === 0) {
+    const fallbackNote = data.note || "اطلاعات کامل کورس‌ها و اسب‌ها در صفحه اول سایت یافت نشد.";
+    await sendText(
+      env.BOT_TOKEN,
+      targetChatId,
+      `🐎 <b>${escapeHtml(site.name)}</b>\n🔗 ${escapeHtml(site.url)}\n\n${escapeHtml(fallbackNote)}`
+    );
+    if (notifyOwnerChatId && String(notifyOwnerChatId) !== String(targetChatId)) {
+      await sendText(env.BOT_TOKEN, notifyOwnerChatId, `⚠️ برای <b>${escapeHtml(site.name)}</b> جدول اسب‌ها یافت نشد (پیام توضیحی ارسال شد).`);
+    }
+    return;
+  }
+
+  // ارسال هر دور به صورت یک پیام جداگانه
+  for (let i = 0; i < races.length; i++) {
+    const msgText = formatRaceMessage(data.eventTitle || site.name, site.url, races[i]);
+    await sendLongText(env.BOT_TOKEN, targetChatId, msgText);
+    if (i < races.length - 1) {
+      await sleep(450);
+    }
+  }
 
   if (notifyOwnerChatId && String(notifyOwnerChatId) !== String(targetChatId)) {
-    await sendText(env.BOT_TOKEN, notifyOwnerChatId, `✅ کورس‌های <b>${escapeHtml(site.name)}</b> به گروه ارسال شد.`);
+    await sendText(
+      env.BOT_TOKEN,
+      notifyOwnerChatId,
+      `✅ تعداد <b>${races.length} دور</b> از <b>${escapeHtml(site.name)}</b> به صورت جداگانه به گروه ارسال شد.`
+    );
   }
+}
+
+function formatRaceMessage(eventTitle, siteUrl, race) {
+  const roundNum = race.roundNumber || "؟";
+  const metaParts = [race.title, race.distance, race.time ? `ساعت ${race.time}` : ""]
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+
+  const lines = [];
+  lines.push(`🏁 <b>${escapeHtml(eventTitle)} — دور ${escapeHtml(roundNum)}</b>`);
+  if (metaParts.length > 0) {
+    lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
+  }
+  lines.push("");
+
+  const horses = Array.isArray(race.horses) ? race.horses : [];
+  if (horses.length === 0) {
+    lines.push("⏳ لیست اسب‌های این دور هنوز در سایت باز نشده یا در صفحه اول نبود.");
+  } else {
+    horses.forEach((h, idx) => {
+      const numLabel = h.number ? `پیراهن ${h.number}` : "";
+      const gateLabel = h.gate ? `دپار ${h.gate}` : "";
+      const tags = [numLabel, gateLabel].filter(Boolean).join(" / ");
+      const tagText = tags ? ` (${escapeHtml(tags)})` : "";
+
+      const name = h.name || "نامشخص";
+      const owner = h.owner || "نامشخص";
+      const trainer = h.trainer || "نامشخص";
+      const jockey = h.jockey || "نامشخص";
+
+      lines.push(`<b>${idx + 1}. ${escapeHtml(name)}</b>${tagText}`);
+      lines.push(`👤 مالک: ${escapeHtml(owner)}`);
+      lines.push(`🧑‍🏫 مربی: ${escapeHtml(trainer)}`);
+      lines.push(`🏇 چابکسوار: ${escapeHtml(jockey)}`);
+      lines.push("");
+    });
+  }
+
+  lines.push(`🔗 <a href="${escapeHtml(siteUrl)}">مشاهده در سایت</a>`);
+  return lines.join("\n").trim();
 }
 
 async function fetchSiteContent(url) {
@@ -311,10 +381,13 @@ async function fetchSiteContent(url) {
     }
 
     const html = await res.text();
+    const nextData = extractNextDataText(html);
     const cleaned = htmlToReadableText(html);
 
+    const combined = nextData ? `${cleaned}\n\n--- NEXT_DATA ---\n${nextData}` : cleaned;
+
     if (
-      cleaned.length < 220 ||
+      combined.length < 220 ||
       /just a moment|enable javascript|attention required|cloudflare/i.test(cleaned.slice(0, 500))
     ) {
       return {
@@ -323,46 +396,111 @@ async function fetchSiteContent(url) {
       };
     }
 
-    return { ok: true, text: cleaned.slice(0, 12000) };
+    return { ok: true, text: combined.slice(0, 42000) };
   } catch (err) {
     return { ok: false, error: `خطای شبکه: ${err.message}` };
   }
+}
+
+function extractNextDataText(html) {
+  const m = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (m && m[1]) {
+    try {
+      const parsed = JSON.parse(m[1]);
+      if (parsed?.props?.pageProps) {
+        return JSON.stringify(parsed.props.pageProps).slice(0, 25000);
+      }
+    } catch {}
+  }
+  const chunks = [];
+  const rscRegex = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
+  let match;
+  while ((match = rscRegex.exec(html)) !== null) {
+    const chunk = match[1]
+      .replace(/\\"/g, "\"")
+      .replace(/\\n/g, "\n");
+    if (/دور|مالک|مربی|چابکسوار|race|jockey|trainer/i.test(chunk)) {
+      chunks.push(chunk);
+    }
+    if (chunks.join("\n").length > 22000) break;
+  }
+  return chunks.join("\n").slice(0, 22000);
 }
 
 function htmlToReadableText(html) {
   return html
     .replace(/<(script|style|noscript|svg|nav|footer|header)[\s\S]*?<\/\1>/gi, " ")
     .replace(/<\/tr>/gi, "\n")
-    .replace(/<\/(p|div|li|h1|h2|h3|h4|section|article)>/gi, "\n")
-    .replace(/<\/(td|th)>/gi, " | ")
-    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(td|th)>/gi, " || ")
+    .replace(/<\/(a|span|div|p|li|h1|h2|h3|h4|section|article|strong|b|small)>/gi, " · ")
+    .replace(/<br\s*\/?>/gi, " · ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/[ \t]+/g, " ")
+    .replace(/(?:·\s*){2,}/g, "· ")
     .replace(/\n\s*\n+/g, "\n")
     .trim();
 }
 
-async function extractRacesWithAi(env, site, rawText, siteIndex = 0) {
-  const sys = `تو متخصص استخراج برنامه مسابقات اسبدوانی هستی.
-متن زیر از یک سایت اسبدوانی (فارسی، ترکی یا انگلیسی) استخراج شده است.
-وظیفه تو:
-1. تمام کورس‌ها (دورها / Yarış / Race) موجود در صفحه را پیدا کن.
-2. برای هر کورس به زبان فارسی روان و مرتب بنویس:
-   🏁 کورس [شماره] | ⏰ ساعت [ساعت] | 📏 مسافت/کلاس/نام کورس
-   و زیر آن لیست اسب‌های حاضر را به ترتیب شماره با جزئیات موجود (نام اسب، چابکسوار، وزن، ریتینگ، عملکرد یا ضریب) فهرست کن.
-3. اگر در صفحه فقط لیست شهرها، پیست‌ها یا برنامه‌های کلی است و جدول اسب‌ها داخل این صفحه نیست، همان لیست و ساعت‌ها را دقیق گزارش بده و بگو برای جزئیات اسب‌ها باید صفحه داخلی هر پیست باز شود.
-4. هیچ اطلاعاتی از خودت نساز! فقط از متن داده‌شده استخراج کن.
-5. از تگ‌های <b>...</b> برای تیترها استفاده کن (از علامت ** استفاده نکن).`;
+async function extractStructuredRaces(env, site, rawText, siteIndex = 0) {
+  const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی هستی.
+متن زیر از سایت ${site.url} گرفته شده است.
+تمامی کورس‌ها (دورها / Race / Yarış) را از متن استخراج کن و دقیقاً فقط یک JSON معتبر مطابق ساختار زیر برگردان (هیچ متن اضافه‌ای قبل یا بعد از JSON ننویس):
+{
+  "eventTitle": "عنوان رویداد و پیست و تاریخ (به فارسی)",
+  "races": [
+    {
+      "roundNumber": 1,
+      "title": "عنوان یا کلاس و نژاد کورس",
+      "distance": "مثلاً 1200 متر",
+      "time": "ساعت شروع کورس یا خالی",
+      "horses": [
+        {
+          "number": "شماره پیراهن یا ردیف",
+          "gate": "شماره دپار یا خالی",
+          "name": "فقط نام اسب (بدون نام پدر و مادر اگر جداست)",
+          "owner": "نام مالک",
+          "trainer": "نام مربی",
+          "jockey": "نام چابکسوار"
+        }
+      ]
+    }
+  ],
+  "note": "اگر جدول اسب‌ها در این صفحه نبود، توضیح کوتاه به فارسی بنویس"
+}
+قوانین مهم:
+1. ستون «مالک / مربی / چابکسوار» در سایت asbdavani.app با جداکننده · از هم جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است. آن‌ها را دقیق تفکیک کن و با هم قاطی نکن.
+2. هیچ اسب، مالک، مربی یا چابکسواری را از خودت حدس نزن و نساز؛ اگر در متن نبود مقدارش را "" بگذار.
+3. اگر چندین دور در متن هست، همه را به ترتیب در آرایه races قرار بده.`;
 
-  const user = `نام منبع: ${site.name}\nآدرس: ${site.url}\n\nمتن استخراج‌شده از سایت:\n${rawText}`;
-  return callBestAi(env, sys, user, 2200, siteIndex);
+  const user = `نام منبع: ${site.name}\nآدرس: ${site.url}\n\nداده‌های استخراج‌شده:\n${rawText}`;
+  const res = await callBestAi(env, sys, user, 8192, siteIndex, true);
+  if (!res.text) return { data: null, error: res.error };
+
+  try {
+    const pure = extractPureJson(res.text);
+    const parsed = JSON.parse(pure);
+    return { data: parsed, error: null };
+  } catch (err) {
+    return { data: null, error: `خطا در خواندن JSON خروجی هوش مصنوعی: ${err.message}` };
+  }
 }
 
-async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 0) {
+function extractPureJson(raw) {
+  const fence = "\u0060\u0060\u0060";
+  let text = String(raw || "").trim();
+  if (text.startsWith(fence)) {
+    text = text.replace(/^\u0060\u0060\u0060(?:json)?/i, "").replace(/\u0060\u0060\u0060$/, "").trim();
+  }
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  return first >= 0 && last > first ? text.slice(first, last + 1) : text;
+}
+
+async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 0, jsonMode = false) {
   let lastError = null;
 
   if (env.GEMINI_API_KEY) {
@@ -376,7 +514,10 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 
       body: JSON.stringify({
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens }
+        generationConfig: {
+          maxOutputTokens: maxTokens,
+          ...(jsonMode ? { responseMimeType: "application/json" } : {})
+        }
       })
     });
     if (res.ok) {
@@ -398,11 +539,12 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 
       },
       body: JSON.stringify({
         model: "command-a-plus-05-2026",
-        temperature: 0.2,
-        max_tokens: maxTokens,
+        temperature: 0.1,
+        max_tokens: Math.min(maxTokens, 4096),
+        ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
         messages: [
           { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
+          { role: "user", content: userPrompt.slice(0, 24000) }
         ]
       })
     });
@@ -434,11 +576,12 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 
         body: JSON.stringify({
           model: m.id,
           reasoning_effort: m.effort,
-          temperature: 0.2,
-          max_tokens: maxTokens,
+          temperature: 0.1,
+          max_tokens: Math.min(maxTokens, 4096),
+          ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
           messages: [
             { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt.slice(0, 6000) }
+            { role: "user", content: userPrompt.slice(0, 6500) }
           ]
         })
       });
@@ -627,6 +770,10 @@ async function tg(token, method, body) {
     body: JSON.stringify(body)
   });
   return res.json();
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 function escapeHtml(str) {
