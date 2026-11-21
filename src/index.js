@@ -5,23 +5,7 @@ const DEFAULT_CONFIG = {
   autoSendEnabled: true,
   scheduleTime: "09:00",
   lastSentDate: "",
-  sites: [
-    {
-      id: "asbdavani",
-      name: "مسابقات ایران (AsbDavani)",
-      url: "https://asbdavani.app/racecards"
-    },
-    {
-      id: "tjk",
-      name: "مسابقات ترکیه (TJK)",
-      url: "https://www.tjk.org/TR/YarisSever/Info/Page/GunlukYarisProgrami"
-    },
-    {
-      id: "unibet",
-      name: "مسابقات اروپا (Unibet)",
-      url: "https://www.unibet.nl/betting/racing"
-    }
-  ]
+  asbdavaniUrl: "https://asbdavani.app/racecards"
 };
 
 export default {
@@ -30,13 +14,14 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/") {
       const cfg = await getConfig(env);
+      const cache = await getSiteCache(env, "asbdavani");
       return jsonRes({
         ok: true,
-        bot: "Horse Racing Auto-Publisher v1.2",
+        bot: "AsbDavani Interactive Bot v2.0",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
-        sitesCount: cfg.sites.length,
+        cachedRoundsCount: cache?.races?.length || 0,
         targetGroupSet: Boolean(cfg.targetChatId),
         scheduleTime: cfg.scheduleTime
       });
@@ -70,13 +55,20 @@ export default {
   async scheduled(controller, env, ctx) {
     if (!env.BOT_TOKEN || !env.BOT_KV) return;
     const cfg = await getConfig(env);
-    if (!cfg.autoSendEnabled || !cfg.targetChatId) return;
+    if (!cfg.autoSendEnabled) return;
 
     const { hhmm, dateStr } = getTehranNow();
     if (cfg.scheduleTime === hhmm && cfg.lastSentDate !== dateStr) {
       cfg.lastSentDate = dateStr;
       await saveConfig(env, cfg);
-      ctx.waitUntil(publishAllSites(env, cfg, cfg.targetChatId, null));
+      ctx.waitUntil(
+        (async () => {
+          const res = await refreshAsbdavaniCache(env, cfg);
+          if (res.ok && cfg.targetChatId) {
+            await sendPublicSitesMenu(env, cfg.targetChatId, false);
+          }
+        })()
+      );
     }
   }
 };
@@ -96,7 +88,7 @@ async function handleSetup(env, url) {
 
   const res = await tg(env.BOT_TOKEN, "setWebhook", payload);
   return textRes(
-    res.ok ? `✅ ربات کورس‌ها به تلگرام متصل شد!\nآدرس: ${webhookUrl}` : `❌ خطا: ${JSON.stringify(res)}`
+    res.ok ? `✅ ربات به تلگرام متصل شد!\nآدرس: ${webhookUrl}` : `❌ خطا: ${JSON.stringify(res)}`
   );
 }
 
@@ -106,6 +98,7 @@ async function handleMessage(env, msg) {
   const text = (msg.text || "").trim();
   const cfg = await getConfig(env);
 
+  // پیام‌های داخل گروه
   if (chat.type === "group" || chat.type === "supergroup") {
     if (text === "/setgroup" || text === "ثبت گروه") {
       const allowed = await isOwnerOrGroupAdmin(env, cfg, chat.id, msg.from.id);
@@ -117,209 +110,237 @@ async function handleMessage(env, msg) {
       await sendText(
         env.BOT_TOKEN,
         chat.id,
-        `✅ این گروه (<b>${escapeHtml(cfg.targetChatTitle)}</b>) به عنوان گروه مقصد ارسال کورس‌ها ثبت شد!`
+        `✅ گروه <b>${escapeHtml(cfg.targetChatTitle)}</b> ثبت شد!\nحالا با دستور <b>کورس</b> یا <b>/races</b> منوی دورها را باز کنید.`
       );
+      return;
+    }
+
+    if (text === "کورس" || text === "کورس ها" || text === "/races") {
+      await sendPublicSitesMenu(env, chat.id, false);
     }
     return;
   }
 
   if (chat.type !== "private") return;
 
+  // ثبت اولین کاربر به عنوان مالک اگر OWNER_ID ست نشده
   if (!cfg.ownerId && !env.OWNER_ID) {
     cfg.ownerId = msg.from.id;
     await saveConfig(env, cfg);
   }
-  const realOwner = env.OWNER_ID ? String(env.OWNER_ID) : String(cfg.ownerId);
-  if (String(msg.from.id) !== realOwner) {
-    await sendText(env.BOT_TOKEN, chat.id, "⛔ این ربات خصوصی است و فقط توسط مالک مدیریت می‌شود.");
-    return;
-  }
+  const isOwner = isBotOwner(env, cfg, msg.from.id);
 
-  const pendingState = env.BOT_KV ? await env.BOT_KV.get(`state:${msg.from.id}`) : null;
-  if (pendingState === "await_site" && !text.startsWith("/")) {
-    await env.BOT_KV.delete(`state:${msg.from.id}`);
-    const parsed = parseSiteInput(text);
-    if (!parsed) {
-      await sendText(env.BOT_TOKEN, chat.id, "❌ لینک معتبر نیست! مثال:\n<code>کورس ایران | https://asbdavani.app/racecards</code>");
+  if (isOwner) {
+    const pending = env.BOT_KV ? await env.BOT_KV.get(`state:${msg.from.id}`) : null;
+    if (pending === "await_time" && !text.startsWith("/")) {
+      await env.BOT_KV.delete(`state:${msg.from.id}`);
+      const norm = normalizeTimeStr(text);
+      if (!norm) {
+        await sendText(env.BOT_TOKEN, chat.id, "❌ فرمت ساعت اشتباه است! مثال: <code>09:00</code> یا <code>10:30</code>");
+        return;
+      }
+      cfg.scheduleTime = norm;
+      await saveConfig(env, cfg);
+      await sendText(env.BOT_TOKEN, chat.id, `✅ ساعت بروزرسانی و ارسال منوی روزانه روی <b>${norm}</b> تنظیم شد.`);
+      await sendOwnerPanel(env, chat.id, cfg);
       return;
     }
-    cfg.sites.push({ id: `s_${Date.now()}`, name: parsed.name, url: parsed.url });
-    await saveConfig(env, cfg);
-    await sendText(env.BOT_TOKEN, chat.id, `✅ سایت <b>${escapeHtml(parsed.name)}</b> اضافه شد.`);
-    await sendMainPanel(env, chat.id, cfg);
-    return;
-  }
 
-  if (pendingState === "await_time" && !text.startsWith("/")) {
-    await env.BOT_KV.delete(`state:${msg.from.id}`);
-    const norm = normalizeTimeStr(text);
-    if (!norm) {
-      await sendText(env.BOT_TOKEN, chat.id, "❌ فرمت ساعت اشتباه است! مثال درست: <code>09:30</code> یا <code>11:00</code>");
+    if (pending === "await_url" && !text.startsWith("/")) {
+      await env.BOT_KV.delete(`state:${msg.from.id}`);
+      let newUrl = text.trim();
+      if (!/^https?:\/\//i.test(newUrl)) newUrl = `https://${newUrl}`;
+      try {
+        new URL(newUrl);
+        cfg.asbdavaniUrl = newUrl;
+        await saveConfig(env, cfg);
+        await sendText(env.BOT_TOKEN, chat.id, `✅ لینک سایت تغییر کرد به:\n<code>${escapeHtml(newUrl)}</code>`);
+        await sendOwnerPanel(env, chat.id, cfg);
+      } catch {
+        await sendText(env.BOT_TOKEN, chat.id, "❌ لینک واردشده معتبر نیست.");
+      }
       return;
     }
-    cfg.scheduleTime = norm;
-    await saveConfig(env, cfg);
-    await sendText(env.BOT_TOKEN, chat.id, `✅ ساعت ارسال خودکار روی <b>${norm}</b> به وقت ایران تنظیم شد.`);
-    await sendMainPanel(env, chat.id, cfg);
-    return;
   }
 
-  if (text.startsWith("/start") || text === "پنل" || text === "/panel") {
-    await sendMainPanel(env, chat.id, cfg);
+  if (text.startsWith("/start") || text === "پنل" || text === "/panel" || text === "کورس" || text === "/races") {
+    if (isOwner) {
+      await sendOwnerPanel(env, chat.id, cfg);
+    } else {
+      await sendPublicSitesMenu(env, chat.id, false);
+    }
   }
 }
 
 async function handleCallback(env, ctx, cb) {
   const data = cb.data || "";
   const msg = cb.message;
-  if (!msg || msg.chat.type !== "private") return;
+  if (!msg || !msg.chat) return;
 
+  const chatId = msg.chat.id;
   const cfg = await getConfig(env);
-  const realOwner = env.OWNER_ID ? String(env.OWNER_ID) : String(cfg.ownerId);
-  if (String(cb.from.id) !== realOwner) {
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "مجاز نیست!", show_alert: true });
-    return;
-  }
+  const isOwner = isBotOwner(env, cfg, cb.from.id);
 
-  if (data === "panel_refresh") {
+  // دکمه‌های عمومی (برای همه کاربران در پی‌وی و گروه)
+  if (data === "site:asbdavani") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    await sendMainPanel(env, msg.chat.id, cfg);
+    let cache = await getSiteCache(env, "asbdavani");
+
+    if (!cache || !Array.isArray(cache.races) || cache.races.length === 0) {
+      await tg(env.BOT_TOKEN, "editMessageText", {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        text: "⏳ در حال دریافت لیست دورها از سایت <b>asbdavani.app</b>...",
+        parse_mode: "HTML"
+      });
+      const res = await refreshAsbdavaniCache(env, cfg);
+      if (!res.ok) {
+        await tg(env.BOT_TOKEN, "editMessageText", {
+          chat_id: chatId,
+          message_id: msg.message_id,
+          text: `⚠️ خطا در دریافت اطلاعات:\n${escapeHtml(res.error)}`,
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]] }
+        });
+        return;
+      }
+      cache = res.cache;
+    }
+
+    await editToRoundsMenu(env, chatId, msg.message_id, cache, isOwner && msg.chat.type === "private");
     return;
   }
 
-  if (data === "toggle_auto") {
-    cfg.autoSendEnabled = !cfg.autoSendEnabled;
-    await saveConfig(env, cfg);
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "به‌روزرسانی شد ✅" });
-    await editMainPanel(env, msg.chat.id, msg.message_id, cfg);
-    return;
-  }
-
-  if (data === "add_site") {
-    if (env.BOT_KV) await env.BOT_KV.put(`state:${cb.from.id}`, "await_site", { expirationTtl: 300 });
+  if (data.startsWith("round:asbdavani:")) {
+    const idx = parseInt(data.split(":")[2], 10);
+    const cache = await getSiteCache(env, "asbdavani");
+    const race = cache?.races?.[idx];
+    if (!race) {
+      await tg(env.BOT_TOKEN, "answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: "اطلاعات این دور قدیمی شده؛ لطفاً دکمه بروزرسانی را بزنید.",
+        show_alert: true
+      });
+      return;
+    }
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    await sendText(
-      env.BOT_TOKEN,
-      msg.chat.id,
-      "🌐 آدرس سایت جدید را بفرستید:\n<code>کورس دبی | https://example.com/races</code>\nیا فقط لینک:\n<code>https://example.com/races</code>"
-    );
+    const msgText = formatRaceMessage(cache.eventTitle || "مسابقات اسبدوانی ایران", cfg.asbdavaniUrl, race);
+    await sendLongText(env.BOT_TOKEN, chatId, msgText);
     return;
   }
 
-  if (data === "set_time") {
+  if (data === "back_sites") {
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
+    if (isOwner && msg.chat.type === "private") {
+      await editToOwnerPanel(env, chatId, msg.message_id, cfg);
+    } else {
+      await editToPublicSitesMenu(env, chatId, msg.message_id);
+    }
+    return;
+  }
+
+  // دکمه‌های مدیریتی (فقط مالک)
+  if (!isOwner) {
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", {
+      callback_query_id: cb.id,
+      text: "این بخش فقط برای مدیر ربات است!",
+      show_alert: true
+    });
+    return;
+  }
+
+  if (data === "admin_refresh:asbdavani") {
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال بروزرسانی..." });
+    await tg(env.BOT_TOKEN, "editMessageText", {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      text: "⏳ در حال دریافت جدیدترین جدول و دورها از <b>asbdavani.app</b>...",
+      parse_mode: "HTML"
+    });
+    const res = await refreshAsbdavaniCache(env, cfg);
+    if (!res.ok) {
+      await tg(env.BOT_TOKEN, "editMessageText", {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        text: `❌ خطا در بروزرسانی:\n${escapeHtml(res.error)}`,
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "🔙 بازگشت", callback_data: "back_sites" }]] }
+      });
+      return;
+    }
+    await editToRoundsMenu(env, chatId, msg.message_id, res.cache, msg.chat.type === "private");
+    return;
+  }
+
+  if (data === "admin_send_group") {
+    if (!cfg.targetChatId) {
+      await tg(env.BOT_TOKEN, "answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: "ابتدا ربات را در گروه ببرید و /setgroup بفرستید!",
+        show_alert: true
+      });
+      return;
+    }
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "ارسال شد ✅" });
+    await sendPublicSitesMenu(env, cfg.targetChatId, false);
+    await sendText(env.BOT_TOKEN, chatId, `✅ منوی دکمه‌ای کورس‌ها به گروه <b>${escapeHtml(cfg.targetChatTitle)}</b> ارسال شد.`);
+    return;
+  }
+
+  if (data === "admin_set_time") {
     if (env.BOT_KV) await env.BOT_KV.put(`state:${cb.from.id}`, "await_time", { expirationTtl: 300 });
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     await sendText(
       env.BOT_TOKEN,
-      msg.chat.id,
-      "🕒 ساعت ارسال روزانه به وقت ایران را بنویسید (دقیقه <code>00</code> یا <code>30</code> باشد).\nمثال: <code>09:00</code> یا <code>10:30</code>"
+      chatId,
+      "🕒 ساعت بروزرسانی و ارسال خودکار روزانه (به وقت ایران) را بفرستید:\nمثال: <code>09:00</code> یا <code>10:30</code>"
     );
     return;
   }
 
-  if (data === "manage_sites") {
+  if (data === "admin_set_url") {
+    if (env.BOT_KV) await env.BOT_KV.put(`state:${cb.from.id}`, "await_url", { expirationTtl: 300 });
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    await sendSitesPanel(env, msg.chat.id, cfg);
+    await sendText(
+      env.BOT_TOKEN,
+      chatId,
+      `🔗 لینک فعلی:\n<code>${escapeHtml(cfg.asbdavaniUrl)}</code>\n\nلینک جدید را بفرستید:`
+    );
     return;
   }
 
-  if (data.startsWith("del_site:")) {
-    const id = data.split(":")[1];
-    cfg.sites = cfg.sites.filter((s) => s.id !== id);
+  if (data === "admin_toggle_auto") {
+    cfg.autoSendEnabled = !cfg.autoSendEnabled;
     await saveConfig(env, cfg);
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "سایت حذف شد 🗑" });
-    await sendSitesPanel(env, msg.chat.id, cfg);
-    return;
-  }
-
-  if (data.startsWith("run_site:")) {
-    const id = data.split(":")[1];
-    const site = cfg.sites.find((s) => s.id === id);
-    if (!site) return;
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال استخراج..." });
-    const dest = cfg.targetChatId || msg.chat.id;
-    ctx.waitUntil(publishSingleSite(env, site, dest, msg.chat.id, 0));
-    return;
-  }
-
-  if (data === "run_all_now") {
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "شروع پردازش..." });
-    const dest = cfg.targetChatId || msg.chat.id;
-    ctx.waitUntil(publishAllSites(env, cfg, dest, msg.chat.id));
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "تغییر کرد ✅" });
+    await editToOwnerPanel(env, chatId, msg.message_id, cfg);
   }
 }
 
-async function publishAllSites(env, cfg, targetChatId, notifyOwnerChatId) {
-  if (cfg.sites.length === 0) {
-    if (notifyOwnerChatId) await sendText(env.BOT_TOKEN, notifyOwnerChatId, "❌ هیچ سایتی تعریف نشده است.");
-    return;
-  }
-  if (notifyOwnerChatId) {
-    await sendText(env.BOT_TOKEN, notifyOwnerChatId, `⏳ در حال بررسی ${cfg.sites.length} سایت و استخراج کورس‌ها با هوش مصنوعی...`);
-  }
-  for (let i = 0; i < cfg.sites.length; i++) {
-    await publishSingleSite(env, cfg.sites[i], targetChatId, notifyOwnerChatId, i);
-  }
-}
-
-async function publishSingleSite(env, site, targetChatId, notifyOwnerChatId, siteIndex = 0) {
-  const scraped = await fetchSiteContent(site.url);
-  if (!scraped.ok) {
-    const errTxt = `⚠️ <b>${escapeHtml(site.name)}</b>\n${escapeHtml(scraped.error)}`;
-    if (notifyOwnerChatId) await sendText(env.BOT_TOKEN, notifyOwnerChatId, errTxt);
-    return;
-  }
-
+async function refreshAsbdavaniCache(env, cfg) {
   if (!hasAiKey(env)) {
-    const msg = "❌ کلید هوش مصنوعی (GEMINI_API_KEY یا GROQ_API_KEY) در کلودفلر ثبت نشده است.";
-    if (notifyOwnerChatId) await sendText(env.BOT_TOKEN, notifyOwnerChatId, msg);
-    return;
+    return { ok: false, error: "کلید هوش مصنوعی (GEMINI_API_KEY یا GROQ_API_KEY) در کلودفلر ثبت نشده است." };
   }
-
-  const aiRes = await extractStructuredRaces(env, site, scraped.text, siteIndex);
+  const scraped = await fetchSiteContent(cfg.asbdavaniUrl);
+  if (!scraped.ok) {
+    return { ok: false, error: scraped.error };
+  }
+  const aiRes = await extractStructuredRaces(env, cfg.asbdavaniUrl, scraped.text);
   if (!aiRes.data) {
-    if (notifyOwnerChatId) {
-      await sendText(
-        env.BOT_TOKEN,
-        notifyOwnerChatId,
-        `❌ خطای هوش مصنوعی برای ${escapeHtml(site.name)}: ${escapeHtml(aiRes.error || "نامشخص")}`
-      );
-    }
-    return;
+    return { ok: false, error: aiRes.error || "خطا در تحلیل داده‌های سایت" };
   }
-
-  const data = aiRes.data;
-  const races = Array.isArray(data.races) ? data.races : [];
-
+  const races = Array.isArray(aiRes.data.races) ? aiRes.data.races : [];
   if (races.length === 0) {
-    const fallbackNote = data.note || "اطلاعات کامل کورس‌ها و اسب‌ها در صفحه اول سایت یافت نشد.";
-    await sendText(
-      env.BOT_TOKEN,
-      targetChatId,
-      `🐎 <b>${escapeHtml(site.name)}</b>\n🔗 ${escapeHtml(site.url)}\n\n${escapeHtml(fallbackNote)}`
-    );
-    if (notifyOwnerChatId && String(notifyOwnerChatId) !== String(targetChatId)) {
-      await sendText(env.BOT_TOKEN, notifyOwnerChatId, `⚠️ برای <b>${escapeHtml(site.name)}</b> جدول اسب‌ها یافت نشد (پیام توضیحی ارسال شد).`);
-    }
-    return;
+    return { ok: false, error: aiRes.data.note || "هیچ دوری در صفحه پیدا نشد." };
   }
-
-  // ارسال هر دور به صورت یک پیام جداگانه
-  for (let i = 0; i < races.length; i++) {
-    const msgText = formatRaceMessage(data.eventTitle || site.name, site.url, races[i]);
-    await sendLongText(env.BOT_TOKEN, targetChatId, msgText);
-    if (i < races.length - 1) {
-      await sleep(450);
-    }
-  }
-
-  if (notifyOwnerChatId && String(notifyOwnerChatId) !== String(targetChatId)) {
-    await sendText(
-      env.BOT_TOKEN,
-      notifyOwnerChatId,
-      `✅ تعداد <b>${races.length} دور</b> از <b>${escapeHtml(site.name)}</b> به صورت جداگانه به گروه ارسال شد.`
-    );
-  }
+  const cacheObj = {
+    updatedAt: getTehranNow().fullStr,
+    eventTitle: aiRes.data.eventTitle || "مسابقات اسبدوانی ایران",
+    siteUrl: cfg.asbdavaniUrl,
+    races
+  };
+  await saveSiteCache(env, "asbdavani", cacheObj);
+  return { ok: true, cache: cacheObj };
 }
 
 function formatRaceMessage(eventTitle, siteUrl, race) {
@@ -337,7 +358,7 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
 
   const horses = Array.isArray(race.horses) ? race.horses : [];
   if (horses.length === 0) {
-    lines.push("⏳ لیست اسب‌های این دور هنوز در سایت باز نشده یا در صفحه اول نبود.");
+    lines.push("⏳ لیست اسب‌های این دور هنوز در سایت ثبت نشده است.");
   } else {
     horses.forEach((h, idx) => {
       const numLabel = h.number ? `پیراهن ${h.number}` : "";
@@ -345,21 +366,135 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
       const tags = [numLabel, gateLabel].filter(Boolean).join(" / ");
       const tagText = tags ? ` (${escapeHtml(tags)})` : "";
 
-      const name = h.name || "نامشخص";
-      const owner = h.owner || "نامشخص";
-      const trainer = h.trainer || "نامشخص";
-      const jockey = h.jockey || "نامشخص";
-
-      lines.push(`<b>${idx + 1}. ${escapeHtml(name)}</b>${tagText}`);
-      lines.push(`👤 مالک: ${escapeHtml(owner)}`);
-      lines.push(`🧑‍🏫 مربی: ${escapeHtml(trainer)}`);
-      lines.push(`🏇 چابکسوار: ${escapeHtml(jockey)}`);
+      lines.push(`<b>${idx + 1}. ${escapeHtml(h.name || "نامشخص")}</b>${tagText}`);
+      lines.push(`👤 مالک: ${escapeHtml(h.owner || "نامشخص")}`);
+      lines.push(`🧑‍🏫 مربی: ${escapeHtml(h.trainer || "نامشخص")}`);
+      lines.push(`🏇 چابکسوار: ${escapeHtml(h.jockey || "نامشخص")}`);
       lines.push("");
     });
   }
 
   lines.push(`🔗 <a href="${escapeHtml(siteUrl)}">مشاهده در سایت</a>`);
   return lines.join("\n").trim();
+}
+
+async function editToRoundsMenu(env, chatId, msgId, cache, showRefreshBtn) {
+  const rows = [];
+  const races = cache.races || [];
+  for (let i = 0; i < races.length; i += 2) {
+    const row = [];
+    const r1 = races[i];
+    row.push({
+      text: `🏁 دور ${r1.roundNumber || i + 1}${r1.time ? ` (${r1.time})` : ""}`,
+      callback_data: `round:asbdavani:${i}`
+    });
+    if (i + 1 < races.length) {
+      const r2 = races[i + 1];
+      row.push({
+        text: `🏁 دور ${r2.roundNumber || i + 2}${r2.time ? ` (${r2.time})` : ""}`,
+        callback_data: `round:asbdavani:${i + 1}`
+      });
+    }
+    rows.push(row);
+  }
+
+  if (showRefreshBtn) {
+    rows.push([{ text: "🔄 بروزرسانی مجدد از سایت", callback_data: "admin_refresh:asbdavani" }]);
+  }
+  rows.push([{ text: "🔙 بازگشت", callback_data: "back_sites" }]);
+
+  const text =
+    `🇮🇷 <b>${escapeHtml(cache.eventTitle)}</b>\n` +
+    `🕒 آخرین بروزرسانی: ${escapeHtml(cache.updatedAt || "امروز")}\n\n` +
+    "👇 برای دریافت لیست اسب‌ها، روی شماره <b>دور</b> موردنظر بزنید:";
+
+  await tg(env.BOT_TOKEN, "editMessageText", {
+    chat_id: chatId,
+    message_id: msgId,
+    text,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows }
+  });
+}
+
+async function sendPublicSitesMenu(env, chatId) {
+  await tg(env.BOT_TOKEN, "sendMessage", {
+    chat_id: chatId,
+    text: "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nبرای دیدن دورها، سایت موردنظر را انتخاب کنید:",
+    parse_mode: "HTML",
+    reply_markup: buildPublicSitesMarkup()
+  });
+}
+
+async function editToPublicSitesMenu(env, chatId, msgId) {
+  await tg(env.BOT_TOKEN, "editMessageText", {
+    chat_id: chatId,
+    message_id: msgId,
+    text: "🐎 <b>برنامه کورس‌های اسبدوانی</b>\n\nبرای دیدن دورها، سایت موردنظر را انتخاب کنید:",
+    parse_mode: "HTML",
+    reply_markup: buildPublicSitesMarkup()
+  });
+}
+
+function buildPublicSitesMarkup() {
+  return {
+    inline_keyboard: [
+      [{ text: "🇮🇷 مسابقات ایران (asbdavani.app)", callback_data: "site:asbdavani" }]
+    ]
+  };
+}
+
+async function sendOwnerPanel(env, chatId, cfg) {
+  const cache = await getSiteCache(env, "asbdavani");
+  await tg(env.BOT_TOKEN, "sendMessage", {
+    chat_id: chatId,
+    text: buildOwnerPanelText(cfg, cache),
+    parse_mode: "HTML",
+    reply_markup: buildOwnerPanelMarkup(cfg)
+  });
+}
+
+async function editToOwnerPanel(env, chatId, msgId, cfg) {
+  const cache = await getSiteCache(env, "asbdavani");
+  await tg(env.BOT_TOKEN, "editMessageText", {
+    chat_id: chatId,
+    message_id: msgId,
+    text: buildOwnerPanelText(cfg, cache),
+    parse_mode: "HTML",
+    reply_markup: buildOwnerPanelMarkup(cfg)
+  });
+}
+
+function buildOwnerPanelText(cfg, cache) {
+  const groupText = cfg.targetChatId
+    ? `✅ ${escapeHtml(cfg.targetChatTitle)}`
+    : "❌ ثبت نشده (در گروه <b>/setgroup</b> بفرستید)";
+  const cacheText = cache?.races?.length
+    ? `✅ ${cache.races.length} دور ذخیره شده (${escapeHtml(cache.updatedAt)})`
+    : "خالی (دکمه بروزرسانی را بزنید)";
+  return (
+    "🐎 <b>پنل مدیریت ربات کورس‌ها</b>\n\n" +
+    `👥 <b>گروه مقصد:</b> ${groupText}\n` +
+    `📦 <b>وضعیت کش ایران:</b> ${cacheText}\n` +
+    `⏰ <b>ساعت خودکار روزانه:</b> ${cfg.scheduleTime} (${cfg.autoSendEnabled ? "روشن ✅" : "خاموش ❌"})`
+  );
+}
+
+function buildOwnerPanelMarkup(cfg) {
+  return {
+    inline_keyboard: [
+      [{ text: "🇮🇷 ورود به دورهای asbdavani.app", callback_data: "site:asbdavani" }],
+      [
+        { text: "🔄 بروزرسانی از سایت", callback_data: "admin_refresh:asbdavani" },
+        { text: "📢 ارسال منو به گروه", callback_data: "admin_send_group" }
+      ],
+      [
+        { text: `🕒 ساعت (${cfg.scheduleTime})`, callback_data: "admin_set_time" },
+        { text: cfg.autoSendEnabled ? "⏸ خاموش خودکار" : "▶️ روشن خودکار", callback_data: "admin_toggle_auto" }
+      ],
+      [{ text: "🔗 تغییر لینک asbdavani", callback_data: "admin_set_url" }]
+    ]
+  };
 }
 
 async function fetchSiteContent(url) {
@@ -369,33 +504,20 @@ async function fetchSiteContent(url) {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "fa-IR,fa;q=0.9,tr-TR;q=0.8,en-US;q=0.7"
+        "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.7"
       }
     });
-
     if (!res.ok) {
-      return {
-        ok: false,
-        error: `سایت اجازه دسترسی مستقیم نداد (کد ${res.status}). این سایت به فاز ۲ (مرورگر Playwright) نیاز دارد.`
-      };
+      return { ok: false, error: `سایت پاسخ نداد (کد ${res.status})` };
     }
-
     const html = await res.text();
     const nextData = extractNextDataText(html);
     const cleaned = htmlToReadableText(html);
-
     const combined = nextData ? `${cleaned}\n\n--- NEXT_DATA ---\n${nextData}` : cleaned;
 
-    if (
-      combined.length < 220 ||
-      /just a moment|enable javascript|attention required|cloudflare/i.test(cleaned.slice(0, 500))
-    ) {
-      return {
-        ok: false,
-        error: "محتوای این سایت با جاوااسکریپت لود می‌شود و با دریافت ساده خالی است؛ برای این سایت به فاز ۲ (مرورگر Playwright) نیاز داریم."
-      };
+    if (combined.length < 220) {
+      return { ok: false, error: "صفحه خالی است یا با جاوااسکریپت لود می‌شود." };
     }
-
     return { ok: true, text: combined.slice(0, 42000) };
   } catch (err) {
     return { ok: false, error: `خطای شبکه: ${err.message}` };
@@ -416,9 +538,7 @@ function extractNextDataText(html) {
   const rscRegex = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
   let match;
   while ((match = rscRegex.exec(html)) !== null) {
-    const chunk = match[1]
-      .replace(/\\"/g, "\"")
-      .replace(/\\n/g, "\n");
+    const chunk = match[1].replace(/\\"/g, "\"").replace(/\\n/g, "\n");
     if (/دور|مالک|مربی|چابکسوار|race|jockey|trainer/i.test(chunk)) {
       chunks.push(chunk);
     }
@@ -445,23 +565,22 @@ function htmlToReadableText(html) {
     .trim();
 }
 
-async function extractStructuredRaces(env, site, rawText, siteIndex = 0) {
-  const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی هستی.
-متن زیر از سایت ${site.url} گرفته شده است.
-تمامی کورس‌ها (دورها / Race / Yarış) را از متن استخراج کن و دقیقاً فقط یک JSON معتبر مطابق ساختار زیر برگردان (هیچ متن اضافه‌ای قبل یا بعد از JSON ننویس):
+async function extractStructuredRaces(env, siteUrl, rawText) {
+  const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی ایران از سایت asbdavani.app هستی.
+تمامی کورس‌ها (دورها) را از متن استخراج کن و دقیقاً فقط یک JSON معتبر مطابق ساختار زیر برگردان:
 {
-  "eventTitle": "عنوان رویداد و پیست و تاریخ (به فارسی)",
+  "eventTitle": "عنوان رویداد، هفته، پیست و تاریخ (به فارسی)",
   "races": [
     {
       "roundNumber": 1,
       "title": "عنوان یا کلاس و نژاد کورس",
       "distance": "مثلاً 1200 متر",
-      "time": "ساعت شروع کورس یا خالی",
+      "time": "ساعت شروع یا خالی",
       "horses": [
         {
           "number": "شماره پیراهن یا ردیف",
           "gate": "شماره دپار یا خالی",
-          "name": "فقط نام اسب (بدون نام پدر و مادر اگر جداست)",
+          "name": "نام اسب",
           "owner": "نام مالک",
           "trainer": "نام مربی",
           "jockey": "نام چابکسوار"
@@ -469,23 +588,21 @@ async function extractStructuredRaces(env, site, rawText, siteIndex = 0) {
       ]
     }
   ],
-  "note": "اگر جدول اسب‌ها در این صفحه نبود، توضیح کوتاه به فارسی بنویس"
+  "note": "اگر جدول اسب‌ها نبود توضیح کوتاه"
 }
 قوانین مهم:
-1. ستون «مالک / مربی / چابکسوار» در سایت asbdavani.app با جداکننده · از هم جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است. آن‌ها را دقیق تفکیک کن و با هم قاطی نکن.
-2. هیچ اسب، مالک، مربی یا چابکسواری را از خودت حدس نزن و نساز؛ اگر در متن نبود مقدارش را "" بگذار.
-3. اگر چندین دور در متن هست، همه را به ترتیب در آرایه races قرار بده.`;
+1. ستون «مالک / مربی / چابکسوار» با جداکننده · از هم جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است. آن‌ها را دقیق تفکیک کن.
+2. هیچ اسب یا اسمی را از خودت نساز؛ اگر در متن نبود مقدارش را "" بگذار.
+3. اگر چندین دور در متن هست، همه را کامل در آرایه races قرار بده.`;
 
-  const user = `نام منبع: ${site.name}\nآدرس: ${site.url}\n\nداده‌های استخراج‌شده:\n${rawText}`;
-  const res = await callBestAi(env, sys, user, 8192, siteIndex, true);
+  const user = `آدرس: ${siteUrl}\n\nداده‌های صفحه:\n${rawText}`;
+  const res = await callBestAi(env, sys, user, 8192, true);
   if (!res.text) return { data: null, error: res.error };
 
   try {
-    const pure = extractPureJson(res.text);
-    const parsed = JSON.parse(pure);
-    return { data: parsed, error: null };
+    return { data: JSON.parse(extractPureJson(res.text)), error: null };
   } catch (err) {
-    return { data: null, error: `خطا در خواندن JSON خروجی هوش مصنوعی: ${err.message}` };
+    return { data: null, error: `خطای JSON: ${err.message}` };
   }
 }
 
@@ -500,7 +617,7 @@ function extractPureJson(raw) {
   return first >= 0 && last > first ? text.slice(first, last + 1) : text;
 }
 
-async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 0, jsonMode = false) {
+async function callBestAi(env, systemPrompt, userPrompt, maxTokens, jsonMode = false) {
   let lastError = null;
 
   if (env.GEMINI_API_KEY) {
@@ -530,21 +647,22 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 
     }
   }
 
-  if (env.COHERE_API_KEY) {
-    const res = await fetch("https://api.cohere.ai/compatibility/v1/chat/completions", {
+  if (env.GROQ_API_KEY) {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${env.COHERE_API_KEY.trim()}`,
+        Authorization: `Bearer ${env.GROQ_API_KEY.trim()}`,
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        model: "command-a-plus-05-2026",
+        model: "qwen/qwen3.8-27b",
+        reasoning_effort: "none",
         temperature: 0.1,
         max_tokens: Math.min(maxTokens, 4096),
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
         messages: [
           { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt.slice(0, 24000) }
+          { role: "user", content: userPrompt.slice(0, 6500) }
         ]
       })
     });
@@ -553,134 +671,24 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, siteIndex = 
       const text = data?.choices?.[0]?.message?.content?.trim();
       if (text) return { text, error: null };
     } else {
-      lastError = `Cohere (${res.status})`;
-    }
-  }
-
-  if (env.GROQ_API_KEY) {
-    const baseModels = [
-      { id: "qwen/qwen3.8-27b", effort: "none" },
-      { id: "openai/gpt-oss-120b", effort: "low" },
-      { id: "openai/gpt-oss-20b", effort: "low" }
-    ];
-    const shift = siteIndex % baseModels.length;
-    const rotated = [...baseModels.slice(shift), ...baseModels.slice(0, shift)];
-
-    for (const m of rotated) {
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.GROQ_API_KEY.trim()}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: m.id,
-          reasoning_effort: m.effort,
-          temperature: 0.1,
-          max_tokens: Math.min(maxTokens, 4096),
-          ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt.slice(0, 6500) }
-          ]
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data?.choices?.[0]?.message?.content?.trim();
-        if (text) return { text, error: null };
-      } else {
-        lastError = `Groq ${m.id} (${res.status})`;
-        if (res.status !== 429) break;
-      }
+      lastError = `Groq (${res.status})`;
     }
   }
 
   return { text: null, error: lastError || "خطای نامشخص" };
 }
 
-async function sendMainPanel(env, chatId, cfg) {
-  await tg(env.BOT_TOKEN, "sendMessage", {
-    chat_id: chatId,
-    text: buildPanelText(cfg),
-    parse_mode: "HTML",
-    reply_markup: buildMainPanelMarkup(cfg)
-  });
+function isBotOwner(env, cfg, userId) {
+  if (env.OWNER_ID) return String(userId) === String(env.OWNER_ID);
+  if (cfg.ownerId) return String(userId) === String(cfg.ownerId);
+  return false;
 }
 
-async function editMainPanel(env, chatId, msgId, cfg) {
-  await tg(env.BOT_TOKEN, "editMessageText", {
-    chat_id: chatId,
-    message_id: msgId,
-    text: buildPanelText(cfg),
-    parse_mode: "HTML",
-    reply_markup: buildMainPanelMarkup(cfg)
-  });
-}
-
-function buildPanelText(cfg) {
-  const groupStatus = cfg.targetChatId
-    ? `✅ ${escapeHtml(cfg.targetChatTitle)} (<code>${cfg.targetChatId}</code>)`
-    : "❌ هنوز ثبت نشده (ربات را در گروه ادمین کنید و <b>/setgroup</b> بفرستید)";
-  return (
-    "🐎 <b>پنل ربات ارسال خودکار کورس‌های اسبدوانی</b>\n\n" +
-    `👥 <b>گروه مقصد:</b> ${groupStatus}\n` +
-    `🌐 <b>تعداد سایت‌ها:</b> ${cfg.sites.length}\n` +
-    `⏰ <b>ساعت ارسال روزانه (ایران):</b> ${cfg.scheduleTime}\n` +
-    `🔄 <b>ارسال خودکار:</b> ${cfg.autoSendEnabled ? "روشن ✅" : "خاموش ❌"}`
-  );
-}
-
-function buildMainPanelMarkup(cfg) {
-  return {
-    inline_keyboard: [
-      [{ text: "🚀 ارسال کورس‌ها همین الان", callback_data: "run_all_now" }],
-      [
-        { text: "🌐 مدیریت / تست سایت‌ها", callback_data: "manage_sites" },
-        { text: "➕ افزودن سایت جدید", callback_data: "add_site" }
-      ],
-      [
-        { text: `🕒 تغییر ساعت (${cfg.scheduleTime})`, callback_data: "set_time" },
-        { text: cfg.autoSendEnabled ? "⏸ خاموش کردن خودکار" : "▶️ روشن کردن خودکار", callback_data: "toggle_auto" }
-      ],
-      [{ text: "🔄 بروزرسانی پنل", callback_data: "panel_refresh" }]
-    ]
-  };
-}
-
-async function sendSitesPanel(env, chatId, cfg) {
-  if (cfg.sites.length === 0) {
-    await sendText(env.BOT_TOKEN, chatId, "لیست سایت‌ها خالی است. از دکمه «➕ افزودن سایت جدید» استفاده کنید.");
-    return;
-  }
-  const rows = cfg.sites.map((s) => [
-    { text: `🚀 تست/ارسال: ${s.name.slice(0, 22)}`, callback_data: `run_site:${s.id}` },
-    { text: "🗑 حذف", callback_data: `del_site:${s.id}` }
-  ]);
-  await tg(env.BOT_TOKEN, "sendMessage", {
-    chat_id: chatId,
-    text: "🌐 <b>لیست سایت‌های تعریف‌شده:</b>\nمی‌توانید تک‌تک تست کنید یا حذف نمایید:",
-    parse_mode: "HTML",
-    reply_markup: { inline_keyboard: rows }
-  });
-}
-
-function parseSiteInput(text) {
-  let name = "";
-  let url = text.trim();
-  if (text.includes("|")) {
-    const parts = text.split("|");
-    name = parts[0].trim();
-    url = parts.slice(1).join("|").trim();
-  }
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  try {
-    const u = new URL(url);
-    if (!name) name = u.hostname.replace(/^www\./, "");
-    return { name, url: u.toString() };
-  } catch {
-    return null;
-  }
+async function isOwnerOrGroupAdmin(env, cfg, chatId, userId) {
+  if (isBotOwner(env, cfg, userId)) return true;
+  const res = await tg(env.BOT_TOKEN, "getChatMember", { chat_id: chatId, user_id: userId });
+  const status = res?.result?.status;
+  return status === "creator" || status === "administrator";
 }
 
 function normalizeTimeStr(raw) {
@@ -697,34 +705,22 @@ function getTehranNow() {
   const d = new Date(Date.now() + 3.5 * 60 * 60 * 1000);
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const mm = d.getUTCMinutes() >= 30 ? "30" : "00";
+  const realMm = String(d.getUTCMinutes()).padStart(2, "0");
   const dateStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-  return { hhmm: `${hh}:${mm}`, dateStr };
+  return { hhmm: `${hh}:${mm}`, dateStr, fullStr: `${dateStr} ${hh}:${realMm}` };
 }
 
 function hasAiKey(env) {
-  return Boolean(env.GEMINI_API_KEY || env.COHERE_API_KEY || env.GROQ_API_KEY);
-}
-
-async function isOwnerOrGroupAdmin(env, cfg, chatId, userId) {
-  if (env.OWNER_ID && String(userId) === String(env.OWNER_ID)) return true;
-  if (cfg.ownerId && String(userId) === String(cfg.ownerId)) return true;
-  const res = await tg(env.BOT_TOKEN, "getChatMember", { chat_id: chatId, user_id: userId });
-  const status = res?.result?.status;
-  return status === "creator" || status === "administrator";
+  return Boolean(env.GEMINI_API_KEY || env.GROQ_API_KEY);
 }
 
 async function getConfig(env) {
-  const base = { ...DEFAULT_CONFIG, sites: [...DEFAULT_CONFIG.sites] };
+  const base = { ...DEFAULT_CONFIG };
   if (!env.BOT_KV) return base;
   const raw = await env.BOT_KV.get("config:main");
   if (!raw) return base;
   try {
-    const parsed = JSON.parse(raw);
-    return {
-      ...base,
-      ...parsed,
-      sites: Array.isArray(parsed.sites) ? parsed.sites : base.sites
-    };
+    return { ...base, ...JSON.parse(raw) };
   } catch {
     return base;
   }
@@ -733,6 +729,22 @@ async function getConfig(env) {
 async function saveConfig(env, cfg) {
   if (!env.BOT_KV) return;
   await env.BOT_KV.put("config:main", JSON.stringify(cfg));
+}
+
+async function getSiteCache(env, key) {
+  if (!env.BOT_KV) return null;
+  const raw = await env.BOT_KV.get(`cache:${key}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function saveSiteCache(env, key, data) {
+  if (!env.BOT_KV) return;
+  await env.BOT_KV.put(`cache:${key}`, JSON.stringify(data));
 }
 
 async function sendLongText(token, chatId, fullText) {
@@ -770,10 +782,6 @@ async function tg(token, method, body) {
     body: JSON.stringify(body)
   });
   return res.json();
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 function escapeHtml(str) {
