@@ -17,7 +17,7 @@ export default {
       const cache = await getSiteCache(env, "asbdavani");
       return jsonRes({
         ok: true,
-        bot: "AsbDavani Interactive Bot v2.0",
+        bot: "AsbDavani Interactive Bot v2.1",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -29,6 +29,22 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/setup") {
       return handleSetup(env, url);
+    }
+
+    if (request.method === "GET" && url.pathname === "/debug-asb") {
+      const expected = env.SETUP_KEY || "1234";
+      if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
+      const cfg = await getConfig(env);
+      const scraped = await fetchSiteContent(cfg.asbdavaniUrl);
+      const cache = await getSiteCache(env, "asbdavani");
+      const rawRounds = [...new Set((scraped.text || "").match(/دور\s*\(?\d+\)?/g) || [])];
+      return jsonRes({
+        fetchOk: scraped.ok,
+        textLength: scraped.text?.length || 0,
+        rawRoundsFoundInHtml: rawRounds,
+        cachedRounds: (cache?.races || []).map((r) => r.roundNumber),
+        sampleStart: (scraped.text || "").slice(0, 600)
+      });
     }
 
     if (request.method === "POST" && (url.pathname === "/webhook" || url.pathname === "/")) {
@@ -65,7 +81,7 @@ export default {
         (async () => {
           const res = await refreshAsbdavaniCache(env, cfg);
           if (res.ok && cfg.targetChatId) {
-            await sendPublicSitesMenu(env, cfg.targetChatId, false);
+            await sendPublicSitesMenu(env, cfg.targetChatId);
           }
         })()
       );
@@ -98,7 +114,6 @@ async function handleMessage(env, msg) {
   const text = (msg.text || "").trim();
   const cfg = await getConfig(env);
 
-  // پیام‌های داخل گروه
   if (chat.type === "group" || chat.type === "supergroup") {
     if (text === "/setgroup" || text === "ثبت گروه") {
       const allowed = await isOwnerOrGroupAdmin(env, cfg, chat.id, msg.from.id);
@@ -116,14 +131,13 @@ async function handleMessage(env, msg) {
     }
 
     if (text === "کورس" || text === "کورس ها" || text === "/races") {
-      await sendPublicSitesMenu(env, chat.id, false);
+      await sendPublicSitesMenu(env, chat.id);
     }
     return;
   }
 
   if (chat.type !== "private") return;
 
-  // ثبت اولین کاربر به عنوان مالک اگر OWNER_ID ست نشده
   if (!cfg.ownerId && !env.OWNER_ID) {
     cfg.ownerId = msg.from.id;
     await saveConfig(env, cfg);
@@ -167,7 +181,7 @@ async function handleMessage(env, msg) {
     if (isOwner) {
       await sendOwnerPanel(env, chat.id, cfg);
     } else {
-      await sendPublicSitesMenu(env, chat.id, false);
+      await sendPublicSitesMenu(env, chat.id);
     }
   }
 }
@@ -181,7 +195,6 @@ async function handleCallback(env, ctx, cb) {
   const cfg = await getConfig(env);
   const isOwner = isBotOwner(env, cfg, cb.from.id);
 
-  // دکمه‌های عمومی (برای همه کاربران در پی‌وی و گروه)
   if (data === "site:asbdavani") {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
     let cache = await getSiteCache(env, "asbdavani");
@@ -239,7 +252,6 @@ async function handleCallback(env, ctx, cb) {
     return;
   }
 
-  // دکمه‌های مدیریتی (فقط مالک)
   if (!isOwner) {
     await tg(env.BOT_TOKEN, "answerCallbackQuery", {
       callback_query_id: cb.id,
@@ -282,7 +294,7 @@ async function handleCallback(env, ctx, cb) {
       return;
     }
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "ارسال شد ✅" });
-    await sendPublicSitesMenu(env, cfg.targetChatId, false);
+    await sendPublicSitesMenu(env, cfg.targetChatId);
     await sendText(env.BOT_TOKEN, chatId, `✅ منوی دکمه‌ای کورس‌ها به گروه <b>${escapeHtml(cfg.targetChatTitle)}</b> ارسال شد.`);
     return;
   }
@@ -333,6 +345,7 @@ async function refreshAsbdavaniCache(env, cfg) {
   if (races.length === 0) {
     return { ok: false, error: aiRes.data.note || "هیچ دوری در صفحه پیدا نشد." };
   }
+  races.sort((a, b) => (Number(a.roundNumber) || 0) - (Number(b.roundNumber) || 0));
   const cacheObj = {
     updatedAt: getTehranNow().fullStr,
     eventTitle: aiRes.data.eventTitle || "مسابقات اسبدوانی ایران",
@@ -513,12 +526,14 @@ async function fetchSiteContent(url) {
     const html = await res.text();
     const nextData = extractNextDataText(html);
     const cleaned = htmlToReadableText(html);
-    const combined = nextData ? `${cleaned}\n\n--- NEXT_DATA ---\n${nextData}` : cleaned;
+    const combined = nextData
+      ? `--- STRUCTURED_NEXT_DATA ---\n${nextData.slice(0, 45000)}\n\n--- HTML_TEXT ---\n${cleaned.slice(0, 15000)}`
+      : cleaned;
 
     if (combined.length < 220) {
       return { ok: false, error: "صفحه خالی است یا با جاوااسکریپت لود می‌شود." };
     }
-    return { ok: true, text: combined.slice(0, 42000) };
+    return { ok: true, text: combined.slice(0, 60000) };
   } catch (err) {
     return { ok: false, error: `خطای شبکه: ${err.message}` };
   }
@@ -530,21 +545,40 @@ function extractNextDataText(html) {
     try {
       const parsed = JSON.parse(m[1]);
       if (parsed?.props?.pageProps) {
-        return JSON.stringify(parsed.props.pageProps).slice(0, 25000);
+        return JSON.stringify(parsed.props.pageProps);
       }
     } catch {}
   }
+
   const chunks = [];
-  const rscRegex = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
-  let match;
-  while ((match = rscRegex.exec(html)) !== null) {
-    const chunk = match[1].replace(/\\"/g, "\"").replace(/\\n/g, "\n");
-    if (/دور|مالک|مربی|چابکسوار|race|jockey|trainer/i.test(chunk)) {
-      chunks.push(chunk);
+  const marker = 'self.__next_f.push([1,"';
+  let pos = 0;
+  while (true) {
+    const start = html.indexOf(marker, pos);
+    if (start === -1) break;
+    let i = start + marker.length;
+    let escaped = false;
+    while (i < html.length) {
+      const ch = html[i];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      }
+      i++;
     }
-    if (chunks.join("\n").length > 22000) break;
+    const rawLiteral = html.slice(start + marker.length, i);
+    pos = i + 1;
+    try {
+      const decoded = JSON.parse(`"${rawLiteral}"`);
+      if (/دور|مالک|مربی|چابکسوار|اسبدوانی|race|horse|jockey|trainer|owner/i.test(decoded)) {
+        chunks.push(decoded);
+      }
+    } catch {}
   }
-  return chunks.join("\n").slice(0, 22000);
+  return chunks.join("\n");
 }
 
 function htmlToReadableText(html) {
@@ -567,7 +601,8 @@ function htmlToReadableText(html) {
 
 async function extractStructuredRaces(env, siteUrl, rawText) {
   const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی ایران از سایت asbdavani.app هستی.
-تمامی کورس‌ها (دورها) را از متن استخراج کن و دقیقاً فقط یک JSON معتبر مطابق ساختار زیر برگردان:
+تمامی کورس‌ها (دور ۱، دور ۲، دور ۳، دور ۴، دور ۵، دور ۶ و هر تعداد که وجود دارد) را کامل از متن استخراج کن و هیچ دوری را جا نینداز!
+دقیقاً فقط یک JSON معتبر مطابق ساختار زیر برگردان:
 {
   "eventTitle": "عنوان رویداد، هفته، پیست و تاریخ (به فارسی)",
   "races": [
@@ -591,9 +626,9 @@ async function extractStructuredRaces(env, siteUrl, rawText) {
   "note": "اگر جدول اسب‌ها نبود توضیح کوتاه"
 }
 قوانین مهم:
-1. ستون «مالک / مربی / چابکسوار» با جداکننده · از هم جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است. آن‌ها را دقیق تفکیک کن.
+1. ستون «مالک / مربی / چابکسوار» با جداکننده · از هم جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است.
 2. هیچ اسب یا اسمی را از خودت نساز؛ اگر در متن نبود مقدارش را "" بگذار.
-3. اگر چندین دور در متن هست، همه را کامل در آرایه races قرار بده.`;
+3. تک‌تک دورهای موجود (مثل ۱ تا ۶ یا ۷) را کامل در آرایه races قرار بده.`;
 
   const user = `آدرس: ${siteUrl}\n\nداده‌های صفحه:\n${rawText}`;
   const res = await callBestAi(env, sys, user, 8192, true);
@@ -621,29 +656,32 @@ async function callBestAi(env, systemPrompt, userPrompt, maxTokens, jsonMode = f
   let lastError = null;
 
   if (env.GEMINI_API_KEY) {
-    const url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": env.GEMINI_API_KEY.trim(),
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          maxOutputTokens: maxTokens,
-          ...(jsonMode ? { responseMimeType: "application/json" } : {})
-        }
-      })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const parts = data?.candidates?.[0]?.content?.parts || [];
-      const text = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join("\n").trim();
-      if (text) return { text, error: null };
-    } else {
-      lastError = `Gemini (${res.status})`;
+    const geminiModels = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+    for (const model of geminiModels) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": env.GEMINI_API_KEY.trim(),
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            maxOutputTokens: maxTokens,
+            ...(jsonMode ? { responseMimeType: "application/json" } : {})
+          }
+        })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const text = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join("\n").trim();
+        if (text) return { text, error: null };
+      } else {
+        lastError = `Gemini ${model} (${res.status})`;
+      }
     }
   }
 
