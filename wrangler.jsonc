@@ -4,5 +4,11 @@
   "compatibility_date": "2026-10-01",
   "triggers": {
     "crons": ["0,30 * * * *"]
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "BOT_KV",
+      "id": "b775b03986374391b70d65e4eb964994"
+    }
+  ]
 }
