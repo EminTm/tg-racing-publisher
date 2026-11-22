@@ -3,6 +3,7 @@ const DEFAULT_CONFIG = {
   targetChatId: null,
   targetChatTitle: "",
   autoSendEnabled: true,
+  imageMode: true,
   scheduleTime: "09:00",
   lastSentDate: "",
   asbdavaniUrl: "https://asbdavani.app/racecards",
@@ -21,10 +22,12 @@ export default {
       const intl = await getJsonKv(env, "cache:intl_meetings");
       return jsonRes({
         ok: true,
-        bot: "Racing Bot v4.1 (Full Rounds Fixed)",
+        bot: "Racing Bot v5.0 (Image + AGF + Iran/TR/EU)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
+        imageRendererReady: Boolean(env.IMAGE_RENDER_URL),
+        imageMode: cfg.imageMode !== false,
         iranRounds: asb?.races?.length || 0,
         turkeyCities: tjk?.cities?.length || 0,
         intlMeetings: intl?.meetings?.length || 0,
@@ -35,19 +38,6 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/setup") {
       return handleSetup(env, url);
-    }
-
-    if (request.method === "GET" && url.pathname === "/debug-intl") {
-      const expected = env.SETUP_KEY || "1234";
-      if (url.searchParams.get("key") !== expected) return textRes("Unauthorized", 403);
-      const cfg = await getConfig(env);
-      const res = await fetchIntlMeetings(cfg.intlUrl);
-      return jsonRes({
-        ok: res.ok,
-        error: res.error || null,
-        meetingsCount: res.meetings?.length || 0,
-        meetings: (res.meetings || []).map((m) => ({ name: m.name, racesCount: m.races.length, times: m.races.map((r) => r.time) }))
-      });
     }
 
     if (request.method === "POST" && (url.pathname === "/webhook" || url.pathname === "/")) {
@@ -226,8 +216,11 @@ async function handleCallback(env, ctx, cb) {
       await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "اطلاعات قدیمی است؛ بروزرسانی کنید.", show_alert: true });
       return;
     }
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    await sendLongText(env.BOT_TOKEN, chatId, formatRaceMessage(cache.eventTitle || "مسابقات ایران", cfg.asbdavaniUrl, race));
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال ارسال..." });
+    await sendRaceOutput(env, cfg, chatId, cache.eventTitle || "مسابقات ایران", cfg.asbdavaniUrl, race, async (fileId) => {
+      race.photoFileId = fileId;
+      await setJsonKv(env, "cache:asbdavani", cache);
+    });
     return;
   }
 
@@ -283,8 +276,11 @@ async function handleCallback(env, ctx, cb) {
       await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "دور قدیمی است؛ بروزرسانی کنید.", show_alert: true });
       return;
     }
-    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id });
-    await sendLongText(env.BOT_TOKEN, chatId, formatRaceMessage(cityCache.eventTitle, cityCache.siteUrl, race));
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "در حال ارسال..." });
+    await sendRaceOutput(env, cfg, chatId, cityCache.eventTitle, cityCache.siteUrl, race, async (fileId) => {
+      race.photoFileId = fileId;
+      await setJsonKv(env, `cache:tjk_city:${cIdx}`, cityCache);
+    });
     return;
   }
 
@@ -345,8 +341,10 @@ async function handleCallback(env, ctx, cb) {
       await setJsonKv(env, cacheKey, raceCache);
     }
 
-    const msgText = formatRaceMessage(`اروپا/بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race);
-    await sendLongText(env.BOT_TOKEN, chatId, msgText);
+    await sendRaceOutput(env, cfg, chatId, `اروپا/بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race, async (fileId) => {
+      raceCache.race.photoFileId = fileId;
+      await setJsonKv(env, cacheKey, raceCache);
+    });
     return;
   }
 
@@ -456,10 +454,114 @@ async function handleCallback(env, ctx, cb) {
     await saveConfig(env, cfg);
     await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "تغییر کرد ✅" });
     await editToOwnerPanel(env, chatId, msg.message_id, cfg);
+    return;
+  }
+
+  if (data === "admin_toggle_image") {
+    cfg.imageMode = cfg.imageMode === false;
+    await saveConfig(env, cfg);
+    await tg(env.BOT_TOKEN, "answerCallbackQuery", { callback_query_id: cb.id, text: "حالت خروجی تغییر کرد ✅" });
+    await editToOwnerPanel(env, chatId, msg.message_id, cfg);
   }
 }
 
-// ================= بخش ۳: اروپا و بین‌الملل (SportingLife + AtTheRaces) =================
+// ================= ارسال عکس جدول یا متن =================
+
+async function sendRaceOutput(env, cfg, chatId, eventTitle, siteUrl, race, onSaveFileId) {
+  const useImage = cfg.imageMode !== false && Boolean(env.IMAGE_RENDER_URL);
+  if (useImage && Array.isArray(race.horses) && race.horses.length > 0) {
+    const caption = buildPhotoCaption(eventTitle, siteUrl, race);
+
+    // ۱. ارسال فوری با file_id کش‌شده
+    if (race.photoFileId) {
+      const cachedRes = await tg(env.BOT_TOKEN, "sendPhoto", {
+        chat_id: chatId,
+        photo: race.photoFileId,
+        caption,
+        parse_mode: "HTML"
+      });
+      if (cachedRes?.ok) return;
+    }
+
+    // ۲. ساخت عکس جدید در Netlify
+    try {
+      const renderUrl = env.IMAGE_RENDER_URL.trim();
+      const headers = { "Content-Type": "application/json" };
+      if (env.RENDER_SECRET) headers["x-render-secret"] = env.RENDER_SECRET;
+
+      const renderRes = await fetch(renderUrl, {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(18000),
+        body: JSON.stringify({
+          eventTitle,
+          roundNumber: race.roundNumber || "1",
+          time: race.time || "",
+          title: race.title || "",
+          distance: race.distance || "",
+          brand: cfg.targetChatTitle || "ربات هوشمند کورس اسبدوانی",
+          horses: race.horses
+        })
+      });
+
+      if (renderRes.ok) {
+        const pngBuf = await renderRes.arrayBuffer();
+        const form = new FormData();
+        form.append("chat_id", String(chatId));
+        form.append("photo", new Blob([pngBuf], { type: "image/png" }), "racecard.png");
+        form.append("caption", caption);
+        form.append("parse_mode", "HTML");
+
+        const tgUpload = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, {
+          method: "POST",
+          body: form
+        });
+        const tgRes = await tgUpload.json();
+        if (tgRes?.ok) {
+          const photos = tgRes.result?.photo;
+          const bestFileId = Array.isArray(photos) && photos.length > 0 ? photos[photos.length - 1].file_id : null;
+          if (bestFileId && onSaveFileId) await onSaveFileId(bestFileId);
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Image render fallback to text:", err);
+    }
+  }
+
+  // ۳. حالت متن (اگر حالت متن انتخاب شده باشد یا سرویس عکس پاسخ ندهد)
+  await sendLongText(env.BOT_TOKEN, chatId, formatRaceMessage(eventTitle, siteUrl, race));
+}
+
+function buildPhotoCaption(eventTitle, siteUrl, race) {
+  const roundNum = race.roundNumber || "؟";
+  const metaParts = [race.title, race.distance, race.time ? `ساعت ${race.time}` : ""]
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+
+  const horses = Array.isArray(race.horses) ? race.horses : [];
+  const favs = horses
+    .filter((h) => h.agf && String(h.agf).trim() !== "—")
+    .sort((a, b) => extractAgfNum(b.agf) - extractAgfNum(a.agf))
+    .slice(0, 3);
+
+  const lines = [];
+  lines.push(`🏁 <b>${escapeHtml(eventTitle)} — دور ${escapeHtml(roundNum)}</b>`);
+  if (metaParts.length > 0) lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
+  if (favs.length > 0) {
+    const favTxt = favs.map((f) => `${escapeHtml(f.name)} (${escapeHtml(f.agf)})`).join(" ، ");
+    lines.push(`🔥 <b>برترین‌های AGF:</b> ${favTxt}`);
+  }
+  lines.push(`🔗 <a href="${escapeHtml(siteUrl)}">مشاهده در سایت</a>`);
+  return lines.join("\n").slice(0, 1000);
+}
+
+function extractAgfNum(str) {
+  const m = /(\d+(?:\.\d+)?)/.exec(String(str || ""));
+  return m ? parseFloat(m[1]) : 0;
+}
+
+// ================= بخش ۳: اروپا و بین‌الملل =================
 
 async function refreshIntlMeetingsCache(env, cfg) {
   const res = await fetchIntlMeetings(cfg.intlUrl);
@@ -493,7 +595,6 @@ function parseSportingLifeMeetings(html) {
   const meetingsMap = new Map();
   const todayUtc = new Date().toISOString().slice(0, 10);
 
-  // ۱. استخراج از __NEXT_DATA__ در صورت وجود
   const nextScript = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
   if (nextScript && nextScript[1]) {
     try {
@@ -516,13 +617,10 @@ function parseSportingLifeMeetings(html) {
     } catch {}
   }
 
-  // ۲. استخراج تکمیلی از همه لینک‌های racecards و results در HTML
   const urlRegex = /\/racing\/(?:racecards|results)\/(\d{4}-\d{2}-\d{2})\/([a-z0-9-]+)\/(?:racecard\/)?(\d+)\/([a-z0-9-]+)/gi;
-  let m;
   const allMatches = [];
-  while ((m = urlRegex.exec(html)) !== null) {
-    allMatches.push(m);
-  }
+  let m;
+  while ((m = urlRegex.exec(html)) !== null) allMatches.push(m);
 
   const hasToday = allMatches.some((x) => x[1] === todayUtc);
   for (const match of allMatches) {
@@ -623,13 +721,11 @@ async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
   const page = await fetchRawHtml(raceStub.url);
   if (!page.ok) return page;
 
-  // ۱. استخراج مستقیم از __NEXT_DATA__ (سریع و بدون محدودیت توکن)
   const directRace = parseSportingLifeRaceFromNextData(page.html, meeting.name, raceStub, rIdx);
   if (directRace && directRace.horses.length > 0) {
     return { ok: true, race: directRace };
   }
 
-  // ۲. پشتیبان هوش مصنوعی
   if (!hasAiKey(env)) {
     return { ok: false, error: "کلید هوش مصنوعی ثبت نشده است." };
   }
@@ -651,6 +747,22 @@ async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
   return { ok: true, race: firstRace };
 }
 
+function oddsToAgfStr(oddsRaw) {
+  const s = String(oddsRaw || "").trim();
+  if (!s) return "";
+  if (/^(evens|evs)$/i.test(s)) return "%50";
+  const frac = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(s);
+  if (frac) {
+    const num = parseFloat(frac[1]);
+    const den = parseFloat(frac[2]);
+    if (num + den > 0) {
+      const pct = Math.round((den / (num + den)) * 100);
+      return `%${pct}`;
+    }
+  }
+  return s;
+}
+
 function parseSportingLifeRaceFromNextData(html, meetingName, raceStub, rIdx) {
   const m = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
   if (!m || !m[1]) return null;
@@ -666,7 +778,8 @@ function parseSportingLifeRaceFromNextData(html, meetingName, raceStub, rIdx) {
       name: ride.horse?.name || ride.horse_name || "نامشخص",
       owner: ride.owner?.name || ride.owner_name || "",
       trainer: ride.trainer?.name || ride.trainer_name || "",
-      jockey: ride.jockey?.name || ride.jockey_name || ""
+      jockey: ride.jockey?.name || ride.jockey_name || "",
+      agf: oddsToAgfStr(ride.betting?.current_odds || ride.forecast_odds || ride.odds || "")
     }));
 
     return {
@@ -700,10 +813,7 @@ function findRacePayload(node, found) {
 }
 
 function slugToTitle(slug) {
-  return String(slug || "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase())
-    .trim();
+  return String(slug || "").replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()).trim();
 }
 
 // ================= بخش ۲: ترکیه (TJK) =================
@@ -765,9 +875,7 @@ async function fetchTjkCities(tjkMainUrl) {
     cities.push({ id: "main", name: "مسابقات امروز ترکیه", url: tjkMainUrl });
   }
 
-  if (cities.length === 0) {
-    return { ok: false, error: "امروز مسابقه‌ای در TJK پیدا نشد." };
-  }
+  if (cities.length === 0) return { ok: false, error: "امروز مسابقه‌ای در TJK پیدا نشد." };
   return { ok: true, cities };
 }
 
@@ -822,7 +930,8 @@ function parseTjkHtmlTables(html, cityName) {
         jockey: fJockey,
         owner: cells.findIndex((c) => /sah[iİı]p/i.test(c)),
         trainer: cells.findIndex((c) => /antren[oö]r/i.test(c)),
-        gate: cells.findIndex((c) => /^st\.?$/i.test(c))
+        gate: cells.findIndex((c) => /^st\.?$/i.test(c)),
+        agf: cells.findIndex((c) => /\bagf\b/i.test(c))
       };
 
       const preText = cleanCellText(html.slice(Math.max(0, trMatch.index - 5500), trMatch.index));
@@ -853,7 +962,8 @@ function parseTjkHtmlTables(html, cityName) {
         name: numMatch ? numMatch[2].trim() : rawHorse,
         owner: cols.owner >= 0 && cells[cols.owner] ? cells[cols.owner] : "",
         trainer: cols.trainer >= 0 && cells[cols.trainer] ? cells[cols.trainer] : "",
-        jockey: cols.jockey >= 0 && cells[cols.jockey] ? cells[cols.jockey] : ""
+        jockey: cols.jockey >= 0 && cells[cols.jockey] ? cells[cols.jockey] : "",
+        agf: cols.agf >= 0 && cells[cols.agf] ? cells[cols.agf] : ""
       });
     }
   }
@@ -872,7 +982,7 @@ function cleanCellText(fragment) {
     .trim();
 }
 
-// ================= بخش ۱: ایران (AsbDavani) =================
+// ================= بخش ۱: ایران =================
 
 async function refreshAsbdavaniCache(env, cfg) {
   if (!hasAiKey(env)) return { ok: false, error: "کلید هوش مصنوعی ثبت نشده است." };
@@ -904,7 +1014,7 @@ async function refreshAsbdavaniCache(env, cfg) {
   return { ok: true, cache: cacheObj };
 }
 
-// ================= منوها و نمایش =================
+// ================= منوها و متن پشتیبان =================
 
 function formatRaceMessage(eventTitle, siteUrl, race) {
   const roundNum = race.roundNumber || "؟";
@@ -927,6 +1037,7 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
       lines.push(`👤 مالک: ${escapeHtml(h.owner || "نامشخص")}`);
       lines.push(`🧑‍🏫 مربی: ${escapeHtml(h.trainer || "نامشخص")}`);
       lines.push(`🏇 چابکسوار: ${escapeHtml(h.jockey || "نامشخص")}`);
+      if (h.agf) lines.push(`📊 AGF / شانس: <b>${escapeHtml(h.agf)}</b>`);
       lines.push("");
     });
   }
@@ -1017,7 +1128,7 @@ async function sendOwnerPanel(env, chatId, cfg) {
   const intl = await getJsonKv(env, "cache:intl_meetings");
   await tg(env.BOT_TOKEN, "sendMessage", {
     chat_id: chatId,
-    text: buildOwnerPanelText(cfg, asb, tjk, intl),
+    text: buildOwnerPanelText(env, cfg, asb, tjk, intl),
     parse_mode: "HTML",
     reply_markup: buildOwnerPanelMarkup(cfg)
   });
@@ -1027,15 +1138,17 @@ async function editToOwnerPanel(env, chatId, msgId, cfg) {
   const asb = await getJsonKv(env, "cache:asbdavani");
   const tjk = await getJsonKv(env, "cache:tjk_cities");
   const intl = await getJsonKv(env, "cache:intl_meetings");
-  await editMsg(env.BOT_TOKEN, chatId, msgId, buildOwnerPanelText(cfg, asb, tjk, intl), buildOwnerPanelMarkup(cfg));
+  await editMsg(env.BOT_TOKEN, chatId, msgId, buildOwnerPanelText(env, cfg, asb, tjk, intl), buildOwnerPanelMarkup(cfg));
 }
 
-function buildOwnerPanelText(cfg, asb, tjk, intl) {
+function buildOwnerPanelText(env, cfg, asb, tjk, intl) {
   const groupText = cfg.targetChatId ? `✅ ${escapeHtml(cfg.targetChatTitle)}` : "❌ ثبت نشده (<b>/setgroup</b>)";
+  const imgStatus = env.IMAGE_RENDER_URL ? (cfg.imageMode !== false ? "عکس جدول 🖼" : "متن 📝") : "⚠️ IMAGE_RENDER_URL ست نشده";
   return (
     "🐎 <b>پنل مدیریت ربات کورس‌ها</b>\n\n" +
     `👥 <b>گروه مقصد:</b> ${groupText}\n` +
     `🇮🇷 ایران: ${asb?.races?.length || 0} دور | 🇹🇷 ترکیه: ${tjk?.cities?.length || 0} شهر | 🌍 اروپا: ${intl?.meetings?.length || 0} پیست\n` +
+    `🎨 <b>نوع خروجی:</b> ${imgStatus}\n` +
     `⏰ <b>ساعت خودکار:</b> ${cfg.scheduleTime} (${cfg.autoSendEnabled ? "روشن ✅" : "خاموش ❌"})`
   );
 }
@@ -1053,7 +1166,10 @@ function buildOwnerPanelMarkup(cfg) {
         { text: "🔄 آپدیت ترکیه", callback_data: "admin_refresh:tjk" },
         { text: "🔄 آپدیت اروپا", callback_data: "admin_refresh:intl" }
       ],
-      [{ text: "📢 ارسال منو به گروه", callback_data: "admin_send_group" }],
+      [
+        { text: "📢 ارسال منو به گروه", callback_data: "admin_send_group" },
+        { text: cfg.imageMode !== false ? "🖼 حالت: عکس" : "📝 حالت: متن", callback_data: "admin_toggle_image" }
+      ],
       [
         { text: `🕒 ساعت (${cfg.scheduleTime})`, callback_data: "admin_set_time" },
         { text: cfg.autoSendEnabled ? "⏸ خاموش خودکار" : "▶️ روشن خودکار", callback_data: "admin_toggle_auto" }
@@ -1152,7 +1268,8 @@ async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
           "name": "نام اسب",
           "owner": "نام مالک",
           "trainer": "نام مربی",
-          "jockey": "نام چابکسوار"
+          "jockey": "نام چابکسوار",
+          "agf": "درصد نظرسنجی/شانس یا امتیاز محبوبیت (مثل %42(1)) یا خالی"
         }
       ]
     }
@@ -1161,8 +1278,8 @@ async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
 }
 قوانین مهم:
 1. ستون «مالک / مربی / چابکسوار» در سایت ایرانی با · جدا شده است؛ به ترتیب اول مالک، دوم مربی و سوم چابکسوار است.
-2. در سایت‌های انگلیسی/بین‌المللی: Owner=مالک، Trainer (T:)=مربی، Jockey (J:)=چابکسوار، Draw=دپار.
-3. هیچ اسب یا اسمی را از خودت نساز! اگر مالک یا موردی در متن نبود مقدارش را "" بگذار.`;
+2. در سایت‌های انگلیسی: Owner=مالک، Trainer=مربی، Jockey=چابکسوار، Draw=دپار.
+3. هیچ اسب یا اسمی را از خودت نساز! اگر موردی در متن نبود مقدارش را "" بگذار.`;
 
   const user = `آدرس: ${siteUrl}\n\nداده‌های صفحه:\n${rawText}`;
   const res = await callBestAi(env, sys, user, 8192, true);
