@@ -1,5 +1,6 @@
-const RENDER_VERSION = "v3-turkmenyurt";
+const RENDER_VERSION = "v4-turkmenyurt";
 const BRAND_TEXT = "مجموعه: ترکمن یورت";
+const SCRATCH_RE = /خط\s*خورده|حذف\s*شده|انصراف|نمی\s*دود|ko[sş]maz|non[\s-]*runner|scratched|withdrawn/i;
 
 const DEFAULT_CONFIG = {
   ownerId: null,
@@ -27,7 +28,7 @@ export default {
       ]);
       return jsonRes({
         ok: true,
-        bot: "Racing Bot v5.3 (Image + AGF + Fixed Gemini & Tehran Time)",
+        bot: "Racing Bot v5.4 (Image + AGF + Scratched + Tehran Time)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -375,10 +376,22 @@ async function handleCallback(env, cb) {
   }
 }
 
+function isEmptyField(v) {
+  const s = String(v || "").trim();
+  return !s || s === "—" || s === "-" || s === "–" || s === "ندارد" || s === "نامشخص";
+}
+
+function isHorseScratched(h, raceHasAnyJockey) {
+  if (!h) return false;
+  if (h.scratched === true) return true;
+  if (SCRATCH_RE.test(h.name || "") || SCRATCH_RE.test(h.jockey || "") || SCRATCH_RE.test(h.agf || "")) return true;
+  if (raceHasAnyJockey && isEmptyField(h.jockey)) return true;
+  return false;
+}
+
 function normalizeDisplayTime(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
-  // تبدیل تاریخ/ساعت ISO UTC (مثل 2026-12-16T10:30:00.000Z) به ساعت ایران (+3:30)
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
     const dt = new Date(s);
     if (!Number.isNaN(dt.getTime())) {
@@ -461,9 +474,11 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
 
 function buildPhotoCaption(eventTitle, siteUrl, race) {
   const cleanTime = normalizeDisplayTime(race.time);
+  const horses = Array.isArray(race.horses) ? race.horses : [];
+  const raceHasAnyJockey = horses.some((h) => !isEmptyField(h?.jockey) && !SCRATCH_RE.test(h?.jockey || ""));
   const metaParts = [race.title, race.distance, cleanTime ? `ساعت ${cleanTime}` : ""].map((x) => String(x || "").trim()).filter(Boolean);
-  const favs = (race.horses || [])
-    .filter((h) => h.agf && String(h.agf).trim() !== "—")
+  const favs = horses
+    .filter((h) => !isHorseScratched(h, raceHasAnyJockey) && h.agf && String(h.agf).trim() !== "—")
     .sort((a, b) => extractAgfNum(b.agf) - extractAgfNum(a.agf))
     .slice(0, 3);
   const lines = [`🏁 <b>${escapeHtml(eventTitle)} — دور ${escapeHtml(race.roundNumber || "؟")}</b>`];
@@ -612,15 +627,21 @@ function parseSportingLifeRaceFromNextData(html, meetingName, raceStub, rIdx) {
       title: found.summary?.name || `پیست ${meetingName}`,
       distance: found.summary?.distance || "",
       time: normalizeDisplayTime(found.summary?.time || raceStub.time || ""),
-      horses: found.rides.map((r, i) => ({
-        number: String(r.cloth_number ?? r.saddle_cloth ?? i + 1),
-        gate: r.draw_number ? String(r.draw_number) : "",
-        name: r.horse?.name || r.horse_name || "نامشخص",
-        owner: r.owner?.name || r.owner_name || "",
-        trainer: r.trainer?.name || r.trainer_name || "",
-        jockey: r.jockey?.name || r.jockey_name || "",
-        agf: oddsToAgfStr(r.betting?.current_odds || r.forecast_odds || r.odds || "")
-      }))
+      horses: found.rides.map((r, i) => {
+        const jockeyName = r.jockey?.name || r.jockey_name || "";
+        const rawOdds = r.betting?.current_odds || r.forecast_odds || r.odds || "";
+        const isNr = Boolean(r.non_runner || r.is_non_runner || /non[\s_-]*runner/i.test(String(r.status || "")) || SCRATCH_RE.test(jockeyName) || SCRATCH_RE.test(rawOdds));
+        return {
+          number: String(r.cloth_number ?? r.saddle_cloth ?? i + 1),
+          gate: r.draw_number ? String(r.draw_number) : "",
+          name: r.horse?.name || r.horse_name || "نامشخص",
+          owner: r.owner?.name || r.owner_name || "",
+          trainer: r.trainer?.name || r.trainer_name || "",
+          jockey: jockeyName,
+          agf: isNr ? "" : oddsToAgfStr(rawOdds),
+          scratched: isNr
+        };
+      })
     };
   } catch { return null; }
 }
@@ -696,7 +717,8 @@ function parseTjkHtmlTables(html, cityName) {
   const races = [];
   let currentRace = null, cols = null, autoRound = 1;
   for (const trMatch of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
-    const cells = [...trMatch[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
+    const rowHtml = trMatch[1];
+    const cells = [...rowHtml.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cleanCellText(c[1]));
     if (!cells.length) continue;
     const fName = cells.findIndex((c) => /at\s*[iİı]sm[iİı]/i.test(c));
     const fJockey = cells.findIndex((c) => /jokey/i.test(c));
@@ -726,16 +748,20 @@ function parseTjkHtmlTables(html, cityName) {
     }
     if (currentRace && cols && cells.length > cols.name) {
       const rawHorse = cells[cols.name] || "";
-      if (!rawHorse || /toplam|koşmaz|at\s*[iİı]sm/i.test(rawHorse)) continue;
-      const nm = /^(\d+)\s*[.\-)]\s*(.+)$/.exec(rawHorse);
+      if (!rawHorse || /toplam|at\s*[iİı]sm/i.test(rawHorse)) continue;
+      const jockeyStr = cells[cols.jockey] || "";
+      const isScratched = /ko[sş]maz/i.test(rawHorse) || /ko[sş]maz/i.test(jockeyStr) || /<(s|del|strike)\b|line-through/i.test(rowHtml);
+      const cleanName = rawHorse.replace(/\s*\(?ko[sş]maz\)?/gi, "").trim();
+      const nm = /^(\d+)\s*[.\-)]\s*(.+)$/.exec(cleanName);
       currentRace.horses.push({
         number: nm ? nm[1] : String(currentRace.horses.length + 1),
         gate: cols.gate >= 0 ? (cells[cols.gate] || "") : "",
-        name: nm ? nm[2].trim() : rawHorse,
+        name: nm ? nm[2].trim() : cleanName,
         owner: cols.owner >= 0 ? (cells[cols.owner] || "") : "",
         trainer: cols.trainer >= 0 ? (cells[cols.trainer] || "") : "",
-        jockey: cells[cols.jockey] || "",
-        agf: cols.agf >= 0 ? (cells[cols.agf] || "") : ""
+        jockey: isScratched ? "" : jockeyStr,
+        agf: cols.agf >= 0 ? (cells[cols.agf] || "") : "",
+        scratched: isScratched
       });
     }
   }
@@ -774,14 +800,20 @@ function formatRaceMessage(eventTitle, siteUrl, race) {
   if (metaParts.length) lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
   lines.push("");
   const horses = Array.isArray(race.horses) ? race.horses : [];
+  const raceHasAnyJockey = horses.some((h) => !isEmptyField(h?.jockey) && !SCRATCH_RE.test(h?.jockey || ""));
   if (!horses.length) lines.push("⏳ لیست اسب‌ها هنوز ثبت نشده است.");
   else horses.forEach((h, i) => {
+    const scratched = isHorseScratched(h, raceHasAnyJockey);
     const tags = [h.number ? `شماره ${h.number}` : "", h.gate ? `دپار ${h.gate}` : ""].filter(Boolean).join(" / ");
-    lines.push(`<b>${i + 1}. ${escapeHtml(h.name || "نامشخص")}</b>${tags ? ` (${escapeHtml(tags)})` : ""}`);
-    lines.push(`👤 مالک: ${escapeHtml(h.owner || "نامشخص")}`);
-    lines.push(`🧑‍🏫 مربی: ${escapeHtml(h.trainer || "نامشخص")}`);
-    lines.push(`🏇 چابکسوار: ${escapeHtml(h.jockey || "نامشخص")}`);
-    if (h.agf) lines.push(`📊 AGF / شانس: <b>${escapeHtml(h.agf)}</b>`);
+    if (scratched) {
+      lines.push(`<b>${i + 1}. <s>${escapeHtml(h.name || "نامشخص")}</s></b>${tags ? ` (${escapeHtml(tags)})` : ""} — ❌ <b>خط خورده</b>`);
+    } else {
+      lines.push(`<b>${i + 1}. ${escapeHtml(h.name || "نامشخص")}</b>${tags ? ` (${escapeHtml(tags)})` : ""}`);
+      lines.push(`👤 مالک: ${escapeHtml(h.owner || "نامشخص")}`);
+      lines.push(`🧑‍🏫 مربی: ${escapeHtml(h.trainer || "نامشخص")}`);
+      lines.push(`🏇 چابکسوار: ${escapeHtml(h.jockey || "نامشخص")}`);
+      if (h.agf) lines.push(`📊 AGF / شانس: <b>${escapeHtml(h.agf)}</b>`);
+    }
     lines.push("");
   });
   lines.push(`🔗 <a href="${escapeHtml(siteUrl)}">مشاهده در سایت</a>`);
@@ -966,7 +998,8 @@ const RACE_RESPONSE_SCHEMA = {
                 owner: { type: "STRING" },
                 trainer: { type: "STRING" },
                 jockey: { type: "STRING" },
-                agf: { type: "STRING" }
+                agf: { type: "STRING" },
+                scratched: { type: "BOOLEAN" }
               },
               required: ["name"]
             }
@@ -986,7 +1019,8 @@ async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
 ۱) در سایت ایرانی ستون مالک/مربی/چابکسوار با · جدا شده است (به ترتیب مالک، مربی، چابکسوار).
 ۲) هیچ داده‌ای از خودت نساز؛ اگر مقداری نبود رشته خالی "" بگذار.
 ۳) اگر هیچ کورس یا اسبی نبود، آرایه races را خالی بگذار و دلیل را در note بنویس.
-۴) برای فیلد time: اگر ساعت در متن به فرمت ISO/UTC است (مثل 2026-12-16T10:30:00.000Z)، دقیقاً همان رشته کامل را در time بگذار تا سیستم آن را به وقت ایران تبدیل کند.`;
+۴) برای فیلد time: اگر ساعت در متن به فرمت ISO/UTC است (مثل 2026-12-16T10:30:00.000Z)، دقیقاً همان رشته کامل را در time بگذار تا سیستم آن را به وقت ایران تبدیل کند.
+۵) اگر اسبی خط خورده، حذف شده، انصراف داده یا سایر اسب‌های همان دور چابکسوار دارند ولی این اسب چابکسوار ندارد، مقدار scratched را true بگذار؛ در غیر این صورت false.`;
 
   const res = await callBestAi(env, sys, `آدرس: ${siteUrl}\n\n${rawText}`, 32768, RACE_RESPONSE_SCHEMA);
   if (!res.text) return { data: null, error: res.error };
