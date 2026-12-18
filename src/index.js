@@ -1,3 +1,6 @@
+const RENDER_VERSION = "v2-turkmenyurt";
+const BRAND_TEXT = "مجموعه: ترکمن یورت";
+
 const DEFAULT_CONFIG = {
   ownerId: null,
   targetChatId: null,
@@ -24,7 +27,7 @@ export default {
       ]);
       return jsonRes({
         ok: true,
-        bot: "Racing Bot v5.1 (Image + AGF)",
+        bot: "Racing Bot v5.2 (Image + AGF + Fixed Gemini)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -54,6 +57,7 @@ export default {
           body: JSON.stringify({
             eventTitle: "تست ارتباط",
             roundNumber: 1,
+            brand: BRAND_TEXT,
             horses: [{ number: "1", gate: "1", name: "تست", owner: "مالک", trainer: "مربی", jockey: "چابکسوار", agf: "%40(1)" }]
           })
         });
@@ -74,10 +78,14 @@ export default {
       }
       try {
         const update = await request.json();
-        if (update.callback_query) await handleCallback(env, update.callback_query);
-        else if (update.message) await handleMessage(env, update.message);
+        // اجرا در پس‌زمینه برای جلوگیری از ارسال تکراری آپدیت توسط تلگرام هنگام تاخیر Gemini
+        if (update.callback_query) {
+          ctx.waitUntil(handleCallback(env, update.callback_query).catch((err) => console.error("Callback error:", err)));
+        } else if (update.message) {
+          ctx.waitUntil(handleMessage(env, update.message).catch((err) => console.error("Message error:", err)));
+        }
       } catch (err) {
-        console.error("Update error:", err);
+        console.error("Update parse error:", err);
       }
       return new Response("OK", { status: 200 });
     }
@@ -202,6 +210,7 @@ async function handleCallback(env, cb) {
     await ack(env, cb.id, "در حال ارسال...");
     return sendRaceOutput(env, cfg, chatId, isPrivateOwner, cache.eventTitle || "مسابقات ایران", cfg.asbdavaniUrl, race, async (fid) => {
       race.photoFileId = fid;
+      race.renderVersion = RENDER_VERSION;
       await setJsonKv(env, "cache:asbdavani", cache);
     });
   }
@@ -243,6 +252,7 @@ async function handleCallback(env, cb) {
     await ack(env, cb.id, "در حال ارسال...");
     return sendRaceOutput(env, cfg, chatId, isPrivateOwner, cityCache.eventTitle, cityCache.siteUrl, race, async (fid) => {
       race.photoFileId = fid;
+      race.renderVersion = RENDER_VERSION;
       await setJsonKv(env, `cache:tjk_city:${cIdx}`, cityCache);
     });
   }
@@ -288,6 +298,7 @@ async function handleCallback(env, cb) {
     }
     return sendRaceOutput(env, cfg, chatId, isPrivateOwner, `اروپا/بین‌الملل — ${meeting.name}`, raceStub.url, raceCache.race, async (fid) => {
       raceCache.race.photoFileId = fid;
+      raceCache.race.renderVersion = RENDER_VERSION;
       await setJsonKv(env, cacheKey, raceCache);
     });
   }
@@ -370,7 +381,7 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
 
   if (useImage && Array.isArray(race.horses) && race.horses.length > 0) {
     const caption = buildPhotoCaption(eventTitle, siteUrl, race);
-    if (race.photoFileId) {
+    if (race.photoFileId && race.renderVersion === RENDER_VERSION) {
       const cachedRes = await tg(env.BOT_TOKEN, "sendPhoto", {
         chat_id: chatId,
         photo: race.photoFileId,
@@ -393,7 +404,7 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
           time: race.time || "",
           title: race.title || "",
           distance: race.distance || "",
-          brand: cfg.targetChatTitle || "ربات هوشمند کورس اسبدوانی",
+          brand: BRAND_TEXT,
           horses: race.horses
         })
       });
@@ -415,7 +426,7 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
         }
         debugErr = `Telegram sendPhoto: ${tgRes?.description || tgRes?.error_code}`;
       } else {
-        debugErr = `Netlify HTTP ${renderRes.status} (${ct}): ${(await renderRes.text()).slice(0, 120)}`;
+        debugErr = `Renderer HTTP ${renderRes.status} (${ct}): ${(await renderRes.text()).slice(0, 120)}`;
       }
     } catch (err) {
       debugErr = `Fetch error: ${err.message}`;
@@ -859,6 +870,7 @@ async function fetchRawHtml(url) {
   try {
     const res = await fetch(url, {
       redirect: "follow",
+      signal: AbortSignal.timeout(15000),
       headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36", "Accept": "text/html,application/xhtml+xml,*/*", "Accept-Language": "en-GB,en;q=0.9,fa-IR,fa;q=0.8,tr-TR;q=0.7" }
     });
     return res.ok ? { ok: true, html: await res.text() } : { ok: false, error: `کد ${res.status}` };
@@ -901,13 +913,59 @@ function htmlToReadableText(html) {
     .replace(/[ \t]+/g, " ").replace(/(?:·\s*){2,}/g, "· ").replace(/\n\s*\n+/g, "\n").trim();
 }
 
+const RACE_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    eventTitle: { type: "STRING" },
+    note: { type: "STRING" },
+    races: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          roundNumber: { type: "INTEGER" },
+          title: { type: "STRING" },
+          distance: { type: "STRING" },
+          time: { type: "STRING" },
+          horses: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                number: { type: "STRING" },
+                gate: { type: "STRING" },
+                name: { type: "STRING" },
+                owner: { type: "STRING" },
+                trainer: { type: "STRING" },
+                jockey: { type: "STRING" },
+                agf: { type: "STRING" }
+              },
+              required: ["name"]
+            }
+          }
+        },
+        required: ["roundNumber", "horses"]
+      }
+    }
+  },
+  required: ["races"]
+};
+
 async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
-  const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی هستی. تمام کورس‌ها (دور ۱ تا آخر) را کامل استخراج کن و فقط یک JSON معتبر برگردان:
-{"eventTitle":"${defaultTitle}","races":[{"roundNumber":1,"title":"","distance":"","time":"","horses":[{"number":"","gate":"","name":"","owner":"","trainer":"","jockey":"","agf":""}]}],"note":""}
-قوانین: ۱) در سایت ایرانی ستون مالک/مربی/چابکسوار با · جدا شده است (به ترتیب مالک، مربی، چابکسوار). ۲) هیچ داده‌ای از خودت نساز.`;
-  const res = await callBestAi(env, sys, `آدرس: ${siteUrl}\n\n${rawText}`, 8192, true);
+  const sys = `تو متخصص استخراج دقیق داده‌های مسابقات اسبدوانی هستی. تمام کورس‌ها (دور ۱ تا آخر) را کامل استخراج کن و فقط یک JSON معتبر مطابق اسکیما برگردان.
+مقدار پیش‌فرض eventTitle: "${defaultTitle}"
+قوانین:
+۱) در سایت ایرانی ستون مالک/مربی/چابکسوار با · جدا شده است (به ترتیب مالک، مربی، چابکسوار).
+۲) هیچ داده‌ای از خودت نساز؛ اگر مقداری نبود رشته خالی "" بگذار.
+۳) اگر هیچ کورس یا اسبی نبود، آرایه races را خالی بگذار و دلیل را در note بنویس.`;
+
+  const res = await callBestAi(env, sys, `آدرس: ${siteUrl}\n\n${rawText}`, 32768, RACE_RESPONSE_SCHEMA);
   if (!res.text) return { data: null, error: res.error };
-  try { return { data: JSON.parse(extractPureJson(res.text)), error: null }; } catch (e) { return { data: null, error: `خطای JSON: ${e.message}` }; }
+  try {
+    return { data: JSON.parse(extractPureJson(res.text)), error: null };
+  } catch (e) {
+    return { data: null, error: `خطای JSON: ${e.message}` };
+  }
 }
 
 function extractPureJson(raw) {
@@ -918,34 +976,88 @@ function extractPureJson(raw) {
   return a >= 0 && b > a ? t.slice(a, b + 1) : t;
 }
 
-async function callBestAi(env, sys, user, maxTokens, jsonMode = false) {
-  let err = null;
+async function callBestAi(env, sys, user, maxTokens, responseSchema = null) {
+  const errors = [];
+
   if (env.GEMINI_API_KEY) {
-    for (const model of ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST",
-        headers: { "x-goog-api-key": env.GEMINI_API_KEY.trim(), "Content-Type": "application/json" },
-        body: JSON.stringify({ system_instruction: { parts: [{ text: sys }] }, contents: [{ role: "user", parts: [{ text: user }] }], generationConfig: { maxOutputTokens: maxTokens, ...(jsonMode ? { responseMimeType: "application/json" } : {}) } })
-      });
-      if (res.ok) {
-        const parts = (await res.json())?.candidates?.[0]?.content?.parts || [];
-        const txt = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join("\n").trim();
-        if (txt) return { text: txt, error: null };
-      } else err = `Gemini ${model} (${res.status})`;
+    const models = ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
+    for (const model of models) {
+      try {
+        const generationConfig = {
+          maxOutputTokens: maxTokens,
+          thinkingConfig: { thinkingLevel: "low" }
+        };
+        if (responseSchema) {
+          generationConfig.responseMimeType = "application/json";
+          generationConfig.responseSchema = responseSchema;
+        }
+
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: "POST",
+          signal: AbortSignal.timeout(25000),
+          headers: { "x-goog-api-key": env.GEMINI_API_KEY.trim(), "Content-Type": "application/json" },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: sys }] },
+            contents: [{ role: "user", parts: [{ text: user }] }],
+            generationConfig
+          })
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const cand = data?.candidates?.[0];
+          const parts = cand?.content?.parts || [];
+          const txt = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join("\n").trim();
+          if (txt) return { text: txt, error: null };
+          const reason = cand?.finishReason || data?.promptFeedback?.blockReason || "EMPTY";
+          errors.push(`${model}: خروجی خالی (${reason})`);
+        } else {
+          let detail = "";
+          try {
+            const errJson = await res.json();
+            detail = errJson?.error?.message || "";
+          } catch {}
+          errors.push(`${model} (${res.status})${detail ? `: ${detail.slice(0, 120)}` : ""}`);
+        }
+      } catch (e) {
+        errors.push(`${model}: ${e.message}`);
+      }
     }
   }
+
   if (env.GROQ_API_KEY) {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${env.GROQ_API_KEY.trim()}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "qwen/qwen3.8-27b", reasoning_effort: "none", temperature: 0.1, max_tokens: Math.min(maxTokens, 4096), ...(jsonMode ? { response_format: { type: "json_object" } } : {}), messages: [{ role: "system", content: sys }, { role: "user", content: user.slice(0, 6500) }] })
-    });
-    if (res.ok) {
-      const txt = (await res.json())?.choices?.[0]?.message?.content?.trim();
-      if (txt) return { text: txt, error: null };
-    } else err = `Groq (${res.status})`;
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        signal: AbortSignal.timeout(25000),
+        headers: { Authorization: `Bearer ${env.GROQ_API_KEY.trim()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "qwen/qwen3.8-27b",
+          reasoning_effort: "none",
+          temperature: 0.1,
+          max_tokens: Math.min(maxTokens, 8192),
+          ...(responseSchema ? { response_format: { type: "json_object" } } : {}),
+          messages: [{ role: "system", content: sys }, { role: "user", content: user.slice(0, 24000) }]
+        })
+      });
+      if (res.ok) {
+        const txt = (await res.json())?.choices?.[0]?.message?.content?.trim();
+        if (txt) return { text: txt, error: null };
+        errors.push("Groq: خروجی خالی");
+      } else {
+        let detail = "";
+        try {
+          const errJson = await res.json();
+          detail = errJson?.error?.message || "";
+        } catch {}
+        errors.push(`Groq (${res.status})${detail ? `: ${detail.slice(0, 100)}` : ""}`);
+      }
+    } catch (e) {
+      errors.push(`Groq: ${e.message}`);
+    }
   }
-  return { text: null, error: err || "خطای نامشخص" };
+
+  return { text: null, error: errors.join(" | ") || "خطای نامشخص" };
 }
 
 function isBotOwner(env, cfg, uid) { return env.OWNER_ID ? String(uid) === String(env.OWNER_ID) : (cfg.ownerId ? String(uid) === String(cfg.ownerId) : false); }
