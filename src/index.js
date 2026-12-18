@@ -1,4 +1,4 @@
-const RENDER_VERSION = "v2-turkmenyurt";
+const RENDER_VERSION = "v3-turkmenyurt";
 const BRAND_TEXT = "مجموعه: ترکمن یورت";
 
 const DEFAULT_CONFIG = {
@@ -27,7 +27,7 @@ export default {
       ]);
       return jsonRes({
         ok: true,
-        bot: "Racing Bot v5.2 (Image + AGF + Fixed Gemini)",
+        bot: "Racing Bot v5.3 (Image + AGF + Fixed Gemini & Tehran Time)",
         kvConnected: Boolean(env.BOT_KV),
         tokenSet: Boolean(env.BOT_TOKEN),
         aiReady: hasAiKey(env),
@@ -57,6 +57,7 @@ export default {
           body: JSON.stringify({
             eventTitle: "تست ارتباط",
             roundNumber: 1,
+            time: "14:00",
             brand: BRAND_TEXT,
             horses: [{ number: "1", gate: "1", name: "تست", owner: "مالک", trainer: "مربی", jockey: "چابکسوار", agf: "%40(1)" }]
           })
@@ -78,7 +79,6 @@ export default {
       }
       try {
         const update = await request.json();
-        // اجرا در پس‌زمینه برای جلوگیری از ارسال تکراری آپدیت توسط تلگرام هنگام تاخیر Gemini
         if (update.callback_query) {
           ctx.waitUntil(handleCallback(env, update.callback_query).catch((err) => console.error("Callback error:", err)));
         } else if (update.message) {
@@ -375,12 +375,31 @@ async function handleCallback(env, cb) {
   }
 }
 
+function normalizeDisplayTime(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  // تبدیل تاریخ/ساعت ISO UTC (مثل 2026-12-16T10:30:00.000Z) به ساعت ایران (+3:30)
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+    const dt = new Date(s);
+    if (!Number.isNaN(dt.getTime())) {
+      const tehran = new Date(dt.getTime() + 3.5 * 3600000);
+      const hh = String(tehran.getUTCHours()).padStart(2, "0");
+      const mm = String(tehran.getUTCMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+  }
+  const m = /\b([012]?\d:[0-5]\d)\b/.exec(s);
+  return m ? m[1] : s;
+}
+
 async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUrl, race, onSaveFileId) {
+  const displayTime = normalizeDisplayTime(race.time);
+  const normalizedRace = { ...race, time: displayTime };
   const useImage = cfg.imageMode !== false && Boolean(env.IMAGE_RENDER_URL);
   let debugErr = null;
 
   if (useImage && Array.isArray(race.horses) && race.horses.length > 0) {
-    const caption = buildPhotoCaption(eventTitle, siteUrl, race);
+    const caption = buildPhotoCaption(eventTitle, siteUrl, normalizedRace);
     if (race.photoFileId && race.renderVersion === RENDER_VERSION) {
       const cachedRes = await tg(env.BOT_TOKEN, "sendPhoto", {
         chat_id: chatId,
@@ -401,7 +420,7 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
         body: JSON.stringify({
           eventTitle,
           roundNumber: race.roundNumber || "1",
-          time: race.time || "",
+          time: displayTime,
           title: race.title || "",
           distance: race.distance || "",
           brand: BRAND_TEXT,
@@ -435,13 +454,14 @@ async function sendRaceOutput(env, cfg, chatId, showDebugErr, eventTitle, siteUr
     debugErr = "IMAGE_RENDER_URL در کلودفلر ثبت نشده است.";
   }
 
-  let fallback = formatRaceMessage(eventTitle, siteUrl, race);
+  let fallback = formatRaceMessage(eventTitle, siteUrl, normalizedRace);
   if (showDebugErr && debugErr) fallback += `\n\n⚠️ <i>علت ارسال نشدن عکس: ${escapeHtml(debugErr)}</i>`;
   await sendLongText(env.BOT_TOKEN, chatId, fallback);
 }
 
 function buildPhotoCaption(eventTitle, siteUrl, race) {
-  const metaParts = [race.title, race.distance, race.time ? `ساعت ${race.time}` : ""].map((x) => String(x || "").trim()).filter(Boolean);
+  const cleanTime = normalizeDisplayTime(race.time);
+  const metaParts = [race.title, race.distance, cleanTime ? `ساعت ${cleanTime}` : ""].map((x) => String(x || "").trim()).filter(Boolean);
   const favs = (race.horses || [])
     .filter((h) => h.agf && String(h.agf).trim() !== "—")
     .sort((a, b) => extractAgfNum(b.agf) - extractAgfNum(a.agf))
@@ -565,7 +585,7 @@ async function fetchAndParseSingleIntlRace(env, meeting, raceStub, rIdx) {
   const first = aiRes.data?.races?.[0];
   if (!first?.horses?.length) return { ok: false, error: aiRes.error || "اسب‌ها استخراج نشدند." };
   if (!first.roundNumber) first.roundNumber = rIdx + 1;
-  if (!first.time && raceStub.time) first.time = raceStub.time;
+  first.time = normalizeDisplayTime(first.time || raceStub.time || "");
   return { ok: true, race: first };
 }
 
@@ -591,7 +611,7 @@ function parseSportingLifeRaceFromNextData(html, meetingName, raceStub, rIdx) {
       roundNumber: rIdx + 1,
       title: found.summary?.name || `پیست ${meetingName}`,
       distance: found.summary?.distance || "",
-      time: found.summary?.time || raceStub.time || "",
+      time: normalizeDisplayTime(found.summary?.time || raceStub.time || ""),
       horses: found.rides.map((r, i) => ({
         number: String(r.cloth_number ?? r.saddle_cloth ?? i + 1),
         gate: r.draw_number ? String(r.draw_number) : "",
@@ -740,6 +760,7 @@ async function refreshAsbdavaniCache(env, cfg) {
   if (!aiRes.data) return { ok: false, error: aiRes.error || "خطای تحلیل" };
   const races = Array.isArray(aiRes.data.races) ? aiRes.data.races : [];
   if (!races.length) return { ok: false, error: aiRes.data.note || "هیچ دوری پیدا نشد." };
+  for (const r of races) r.time = normalizeDisplayTime(r.time);
   races.sort((a, b) => (Number(a.roundNumber) || 0) - (Number(b.roundNumber) || 0));
   const cacheObj = { updatedAt: getTehranNow().fullStr, eventTitle: aiRes.data.eventTitle || "مسابقات ایران", siteUrl: cfg.asbdavaniUrl, races };
   await setJsonKv(env, "cache:asbdavani", cacheObj);
@@ -747,7 +768,8 @@ async function refreshAsbdavaniCache(env, cfg) {
 }
 
 function formatRaceMessage(eventTitle, siteUrl, race) {
-  const metaParts = [race.title, race.distance, race.time ? `ساعت ${race.time}` : ""].map((x) => String(x || "").trim()).filter(Boolean);
+  const cleanTime = normalizeDisplayTime(race.time);
+  const metaParts = [race.title, race.distance, cleanTime ? `ساعت ${cleanTime}` : ""].map((x) => String(x || "").trim()).filter(Boolean);
   const lines = [`🏁 <b>${escapeHtml(eventTitle)} — دور ${escapeHtml(race.roundNumber || "؟")}</b>`];
   if (metaParts.length) lines.push(`📌 ${escapeHtml(metaParts.join(" | "))}`);
   lines.push("");
@@ -795,7 +817,10 @@ async function editToIntlMeetingsMenu(env, chatId, msgId, intlCache, showRefresh
 }
 
 async function editToIntlRacesMenu(env, chatId, msgId, mIdx, meeting) {
-  const rows = buildChunkedButtons(meeting.races || [], (r, i) => ({ text: `🏁 دور ${i + 1}${r.time ? ` (${r.time})` : ""}`, callback_data: `intl_round:${mIdx}:${i}` }));
+  const rows = buildChunkedButtons(meeting.races || [], (r, i) => {
+    const t = normalizeDisplayTime(r.time);
+    return { text: `🏁 دور ${i + 1}${t ? ` (${t})` : ""}`, callback_data: `intl_round:${mIdx}:${i}` };
+  });
   rows.push([{ text: "🔙 بازگشت به پیست‌های اروپا", callback_data: "back_intl_cities" }]);
   await editMsg(env.BOT_TOKEN, chatId, msgId, `🌍 <b>پیست ${escapeHtml(meeting.name)}</b>\n\n👇 روی شماره <b>دور</b> بزنید:`, { inline_keyboard: rows });
 }
@@ -811,7 +836,10 @@ function buildChunkedButtons(list, mapper) {
 }
 
 function buildRoundRows(races, prefix) {
-  return buildChunkedButtons(races, (r, i) => ({ text: `🏁 دور ${r.roundNumber || i + 1}${r.time ? ` (${r.time})` : ""}`, callback_data: `${prefix}${i}` }));
+  return buildChunkedButtons(races, (r, i) => {
+    const t = normalizeDisplayTime(r.time);
+    return { text: `🏁 دور ${r.roundNumber || i + 1}${t ? ` (${t})` : ""}`, callback_data: `${prefix}${i}` };
+  });
 }
 
 function buildPublicSitesMarkup() {
@@ -957,7 +985,8 @@ async function extractStructuredRaces(env, siteUrl, rawText, defaultTitle) {
 قوانین:
 ۱) در سایت ایرانی ستون مالک/مربی/چابکسوار با · جدا شده است (به ترتیب مالک، مربی، چابکسوار).
 ۲) هیچ داده‌ای از خودت نساز؛ اگر مقداری نبود رشته خالی "" بگذار.
-۳) اگر هیچ کورس یا اسبی نبود، آرایه races را خالی بگذار و دلیل را در note بنویس.`;
+۳) اگر هیچ کورس یا اسبی نبود، آرایه races را خالی بگذار و دلیل را در note بنویس.
+۴) برای فیلد time: اگر ساعت در متن به فرمت ISO/UTC است (مثل 2026-12-16T10:30:00.000Z)، دقیقاً همان رشته کامل را در time بگذار تا سیستم آن را به وقت ایران تبدیل کند.`;
 
   const res = await callBestAi(env, sys, `آدرس: ${siteUrl}\n\n${rawText}`, 32768, RACE_RESPONSE_SCHEMA);
   if (!res.text) return { data: null, error: res.error };
